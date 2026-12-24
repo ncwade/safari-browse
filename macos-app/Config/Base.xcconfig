@@ -4,7 +4,8 @@ ALWAYS_SEARCH_USER_PATHS = NO
 SWIFT_VERSION = 5.0
 SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated
 
-// App Sandbox is always enabled: macOS pkd rejects unsandboxed .appex bundles.
+// App Sandbox is required by macOS pkd for Safari Web Extensions and by macOS TCC
+// so SafariBrowse.app can host the relay helper with App Group access.
 ENABLE_APP_SANDBOX = YES
 ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO
 ENABLE_HARDENED_RUNTIME = YES
@@ -18,6 +19,7 @@ SAFARI_BROWSE_BUNDLE_ID = com.ncwade.safari-browse
 SAFARI_BROWSE_APP_GROUP =
 SAFARI_BROWSE_EXT_DIR = $(PROJECT_DIR)/../dist-safari/extension
 SAFARI_BROWSE_HELPER_BIN =
+SAFARI_BROWSE_APP_ENTITLEMENTS = Config/Sandboxed.entitlements
+SAFARI_BROWSE_EXT_ENTITLEMENTS = Config/Sandboxed.entitlements
 
 CODE_SIGN_STYLE = Automatic
-CODE_SIGN_ENTITLEMENTS = Config/Sandboxed.entitlements

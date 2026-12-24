@@ -45,7 +45,7 @@ flowchart TD
 
 ### 1. Build and install `SafariBrowse.app`
 
-`nix run .#build-safari-app` uses the Nix-built `safari-browse` binary and Safari Web Extension bundle, compiles `SafariBrowse.app` using system Xcode outside the Nix sandbox, embeds the binary at `SafariBrowse.app/Contents/Helpers/safari-browse`, and installs the app into `~/Applications/SafariBrowse.app`.
+`nix run .#build-safari-app` uses the Nix-built `safari-browse` binary and Safari Web Extension bundle, compiles `SafariBrowse.app` using system Xcode outside the Nix sandbox, embeds the CLI binary at `SafariBrowse.app/Contents/Helpers/safari-browse` alongside the sandbox-inheriting relay helper `Contents/Helpers/safari-browse-relay`, and installs the app into `~/Applications/SafariBrowse.app`.
 
 For persistent local signing (required for live Safari automation and so Safari remembers the extension across rebuilds):
 
@@ -77,7 +77,7 @@ nix run .#install-cli
 
 This symlinks `~/Applications/SafariBrowse.app/Contents/Helpers/safari-browse` into `~/.local/bin/safari-browse` and prints `safari-browse version`. You can also invoke `~/Applications/SafariBrowse.app/Contents/Helpers/safari-browse` directly.
 
-Using the bundled binary keeps the CLI/relay and the Safari Web Extension always version-matched. The relay (`safari-browse serve`) spawns automatically on demand on the first CLI or MCP request, so no always-on background daemon is required.
+Using the bundled binary keeps the CLI/relay and the Safari Web Extension always version-matched. The relay spawns automatically on demand on the first CLI or MCP request via LaunchServices (`SafariBrowse.app --relay` launching the sandbox-inheriting `Contents/Helpers/safari-browse-relay` helper) when no explicit socket, token, or files override is set, so macOS attributes App Group container access to `SafariBrowse.app` without requiring Full Disk Access or an always-on background daemon.
 
 For standalone builds or interactive development with Nix:
 

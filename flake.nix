@@ -378,11 +378,13 @@
             fi
 
             if [[ -n "$APP_GROUP" ]]; then
-              echo "==> Using sandboxed App Group entitlements ($APP_GROUP)"
-              ENTITLEMENTS="Config/SandboxedAppGroup.entitlements"
+              echo "==> Using App Group entitlements ($APP_GROUP)"
+              APP_ENTITLEMENTS="Config/HostSandboxedAppGroup.entitlements"
+              EXT_ENTITLEMENTS="Config/SandboxedAppGroup.entitlements"
             else
               echo "==> Using sandboxed entitlements (no App Group)"
-              ENTITLEMENTS="Config/Sandboxed.entitlements"
+              APP_ENTITLEMENTS="Config/Sandboxed.entitlements"
+              EXT_ENTITLEMENTS="Config/Sandboxed.entitlements"
             fi
 
             COMMON_XCODEBUILD_ARGS=(
@@ -395,7 +397,8 @@
               "SAFARI_BROWSE_EXT_DIR=$EXT_DIR"
               "SAFARI_BROWSE_APP_GROUP=$APP_GROUP"
               "SAFARI_BROWSE_HELPER_BIN=$HELPER_BIN"
-              "CODE_SIGN_ENTITLEMENTS=$ENTITLEMENTS"
+              "SAFARI_BROWSE_APP_ENTITLEMENTS=$APP_ENTITLEMENTS"
+              "SAFARI_BROWSE_EXT_ENTITLEMENTS=$EXT_ENTITLEMENTS"
             )
 
             LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"

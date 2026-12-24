@@ -27,14 +27,38 @@ fn is_relay_alive(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
-fn ensure_relay_running(port: u16) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    if is_relay_alive(port) {
-        return true
+fn find_safari_browse_app(self_exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let suffix = "/Contents/Helpers/safari-browse"
+    if self_exe.ends_with(suffix) && self_exe.len() > suffix.len() {
+        let app_path = self_exe[0..self_exe.len() - suffix.len()].clone()
+        if std.sys.Fs.exists(app_path) ?? false {
+            return .Some(app_path)
+        }
     }
-    let self_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "safari-browse" }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let user_app = std.path.join(home, "Applications/SafariBrowse.app")
+        if std.sys.Fs.exists(user_app) ?? false {
+            return .Some(user_app)
+        }
+    }
+    let sys_app = "/Applications/SafariBrowse.app"
+    if std.sys.Fs.exists(sys_app) ?? false {
+        return .Some(sys_app)
+    }
+    .None
+}
+
+fn push_forwarded_flag(mut args: Vec<str>, env_key: str, flag: str) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(env_key) is .Some(val) {
+        args.push(flag.clone())
+        args.push(val)
+    }
+}
+
+fn spawn_detached_cmd(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.Command {
-        program: self_exe,
-        args: ["serve"],
+        program: program.clone(),
+        args: args.clone(),
         cwd: "",
         env: .None,
         stdout: .Null,
@@ -58,18 +82,21 @@ fn ensure_relay_running(port: u16) -> bool needs { std.sys.Net, std.sys.Clock, s
         .Some(c) => {
             let det = c.detach()
             match move det {
-                .Ok(_) => (),
+                .Ok(_) => true,
                 .Err(e) => {
                     let std.sys.IoDetachError { child, .. } = move e
                     child.abort()
-                    return false
+                    false
                 }
             }
         }
-        .None => return false,
+        .None => false,
     }
+}
+
+fn wait_for_relay(port: u16, attempts: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     let i: u64 = 0
-    while i < 80 {
+    while i < attempts {
         std.sys.Clock.sleep(std.time.millis(50))
         if is_relay_alive(port) {
             return true
@@ -77,6 +104,46 @@ fn ensure_relay_running(port: u16) -> bool needs { std.sys.Net, std.sys.Clock, s
         i = i + 1
     }
     false
+}
+
+fn ensure_relay_running(port: u16) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if is_relay_alive(port) {
+        return true
+    }
+    let self_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "safari-browse" }
+    // Launch via SafariBrowse.app (--relay) when no explicit socket, token, or files override
+    // is set so macOS attributes App Group container TCC access to SafariBrowse.app.
+    let has_override = std.sys.Env.var_non_empty("SAFARI_BROWSE_SOCKET").is_some()
+        || std.sys.Env.var_non_empty("SAFARI_BROWSE_TOKEN").is_some()
+        || std.sys.Env.var_non_empty("SAFARI_BROWSE_TOKEN_FILE").is_some()
+        || std.sys.Env.var_non_empty("SAFARI_BROWSE_FILES_DIR").is_some()
+    if !has_override {
+        if find_safari_browse_app(self_exe) is .Some(app_path) {
+            let open_args: Vec<str> = [
+                "-g",
+                "-j",
+                "-n",
+                "-a",
+                app_path,
+                "--args",
+                "--relay",
+                "--port",
+                std.text.show(port),
+            ]
+            push_forwarded_flag(mut open_args, "SAFARI_BROWSE_APP_GROUP", "--app-group")
+            push_forwarded_flag(mut open_args, "SAFARI_BROWSE_ALLOW_VISIBLE_CAPTURE", "--allow-visible-capture")
+            if spawn_detached_cmd("/usr/bin/open", open_args) && wait_for_relay(port, 80) {
+                return true
+            }
+            if is_relay_alive(port) {
+                return true
+            }
+        }
+    }
+    if !spawn_detached_cmd(self_exe, ["serve"]) {
+        return false
+    }
+    wait_for_relay(port, 80)
 }
 
 @derive(std.Json)
