@@ -2,8 +2,6 @@
 
 Safari browser automation MCP server and CLI powered by [Blood](https://github.com/anomalyco/blood), a Unix domain socket relay, a macOS `SafariWebExtensionHandler` native messaging bridge, and a first-party DOM snapshot and selector engine (`safari-ext/src/helpers/`). Single pure-Blood binary with zero `unsafe`, zero FFI, and zero external Blood or npm dependencies.
 
-> **Status:** Until signed and notarized releases ship, live Safari automation requires building `SafariBrowse.app` from source with Xcode and an Apple Developer `DEVELOPMENT_TEAM` (see [Build and install `SafariBrowse.app`](#1-build-and-install-safaribrowseapp)). `--ad-hoc` builds are for build and CI verification only — macOS App Sandbox prevents an ad-hoc `.appex` without an App Group from connecting to the relay socket.
-
 ## Architecture
 
 ```mermaid
@@ -37,13 +35,32 @@ flowchart TD
 
 ## Quickstart
 
-### Prerequisites
+### Option A: Install from a signed & notarized release (recommended)
+
+1. Download `SafariBrowse-<version>-arm64.dmg` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/ncwade/safari-browse/releases).
+2. Open the DMG and drag **SafariBrowse.app** into `/Applications` or `~/Applications`.
+3. Launch **SafariBrowse.app** once to register the embedded Safari Web Extension.
+4. Symlink the bundled CLI binary onto your `PATH`:
+
+   ```bash
+   mkdir -p ~/.local/bin
+   ln -sf /Applications/SafariBrowse.app/Contents/Helpers/safari-browse ~/.local/bin/safari-browse
+   safari-browse version
+   ```
+
+   *(Use `~/Applications/SafariBrowse.app` in the path above if you installed it there.)*
+
+Then continue to [Safari Setup](#safari-setup) and [MCP Client Setup](#mcp-client-setup).
+
+### Option B: Build from source (Nix + Xcode)
+
+#### Prerequisites
 
 - **macOS 14.0+ (Sonoma)** on Apple Silicon (`aarch64-darwin`)
 - **[Nix](https://nixos.org/)** with flakes enabled (`flake.nix` pins Blood `0.0.22` and provides `esbuild`, Node.js, `jq`, `git`, and `curl` via `nix develop` — zero `node_modules`)
 - **Xcode** (`/usr/bin/xcodebuild`, `/usr/bin/swift` — used outside the Nix sandbox to build `SafariBrowse.app` and run `nix run .#test-webkit` and `nix run .#test-swift`)
 
-### 1. Build and install `SafariBrowse.app`
+#### 1. Build and install `SafariBrowse.app`
 
 `nix run .#build-safari-app` uses the Nix-built `safari-browse` binary and Safari Web Extension bundle, compiles `SafariBrowse.app` using system Xcode outside the Nix sandbox, embeds the CLI binary at `SafariBrowse.app/Contents/Helpers/safari-browse` alongside the sandbox-inheriting relay helper `Contents/Helpers/safari-browse-relay`, and installs the app into `~/Applications/SafariBrowse.app`.
 
@@ -67,7 +84,7 @@ macOS requires Safari Web Extension `.appex` bundles to be App Sandboxed, so `ni
 
 > **`--ad-hoc` caveat:** Ad-hoc builds have no `DEVELOPMENT_TEAM` or shared App Group container, so the App Sandboxed `.appex` cannot open the unsandboxed relay socket at `~/.local/state/safari-browse/relay.sock` (App Sandbox container socket mismatch). Use `--ad-hoc` only for build/CI verification; use `DEVELOPMENT_TEAM=<TEAM_ID>` for live local Safari automation, or `DEVELOPMENT_TEAM=<TEAM_ID> nix run .#build-safari-app -- --developer-id --bundle-id <reverse-dns-id>` for Developer ID distribution.
 
-### 2. Expose the bundled `safari-browse` CLI
+#### 2. Expose the bundled `safari-browse` CLI
 
 Symlink the bundled helper binary onto your `PATH` (configurable with `-- --app <path>` and `-- --bin-dir <dir>`) and verify its version:
 
