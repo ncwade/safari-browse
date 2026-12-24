@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build & Test (macOS Apple Silicon)
+    runs-on: macos-15
+    if: github.repository == 'ncwade/safari-browse' && github.actor == 'ncwade'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Run pure flake checks (Blood + Web Extension)
+        run: nix flake check
+
+      - name: Run Swift unit tests
+        run: nix run .#test-swift
+
+      - name: Run WKWebView content-bundle smoke test
+        run: nix run .#test-webkit
+
+      - name: Run end-to-end test suite
+        run: nix run .#test-e2e
+
+      - name: Build ad-hoc SafariBrowse.app
+        run: nix run .#build-safari-app -- --ad-hoc --no-install --output "$RUNNER_TEMP/SafariBrowse.app"

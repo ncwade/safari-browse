@@ -1,0 +1,160 @@
+namespace sb.relay;
+
+/// Maximum raw upload file size (2.5 MiB) so base64 encoding fits safely under the wire frame cap.
+pub const MAX_UPLOAD_RAW_BYTES: u64 = 2621440;
+
+/// Base64-encoded file loaded from inside the sandboxed file roots for `upload`.
+pub struct SandboxedUploadFile {
+    name: str,
+    mime_type: str,
+    base64: str,
+}
+
+fn is_under_root(candidate: str, root: str) -> bool {
+    let c = std.path.normalize(candidate)
+    let r = std.path.normalize(root)
+    if r == "/" {
+        return c.starts_with("/")
+    }
+    if c == r {
+        return true
+    }
+    let prefix = if r.ends_with("/") { r.clone() } else { "${r}/" }
+    c.starts_with(prefix)
+}
+
+fn has_parent_segment(p: str) -> bool {
+    let parts = p.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == ".." { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Resolves an existing user-supplied file path against `default_dir` and validates it falls inside `roots`.
+pub fn resolve_sandboxed_path(
+    target: str,
+    default_dir: str,
+    roots: [str],
+) -> std.Result<str, str> needs { std.sys.Fs } {
+    if target.is_empty() { return .Err("upload: path must not be empty") }
+    if target.contains("\0") { return .Err("upload: path contains NUL byte") }
+    if has_parent_segment(target) { return .Err("upload: path escape with '..' is refused") }
+    let joined = if target.starts_with("/") { target.clone() } else { std.path.join(default_dir, target) }
+    let canonical = try {
+        std.sys.Fs.resolve(joined)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("upload: path '${target}' cannot be resolved or does not exist"),
+    }
+    for root in roots {
+        if (try std.sys.Fs.resolve(root)) is .Ok(cr) {
+            if is_under_root(canonical, cr) {
+                return .Ok(canonical)
+            }
+        }
+    }
+    .Err("upload: path '${target}' is outside allowed file roots")
+}
+
+const MIME_TYPES: [(str, str); 17] = [
+    (".txt", "text/plain"),
+    (".json", "application/json"),
+    (".png", "image/png"),
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".gif", "image/gif"),
+    (".webp", "image/webp"),
+    (".svg", "image/svg+xml"),
+    (".pdf", "application/pdf"),
+    (".html", "text/html"),
+    (".htm", "text/html"),
+    (".css", "text/css"),
+    (".js", "text/javascript"),
+    (".mjs", "text/javascript"),
+    (".csv", "text/csv"),
+    (".xml", "application/xml"),
+    (".zip", "application/zip"),
+];
+
+fn infer_mime_type(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    for (ext, mime) in MIME_TYPES {
+        if lower.ends_with(ext) {
+            return mime.clone()
+        }
+    }
+    "application/octet-stream"
+}
+
+fn read_regular_fd_capped(
+    fd: std.os.Fd,
+    label: str,
+    max_bytes: u64,
+) -> std.Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("upload: failed to fstat '${label}'"),
+    }
+    if !(st.kind is .File) {
+        return .Err("upload: '${label}' is not a regular file")
+    }
+    if st.len > max_bytes {
+        return .Err("upload: file '${label}' is ${std.text.show(st.len)} bytes (exceeds ${std.text.show(max_bytes)} byte limit)")
+    }
+    let buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        if buf.len() > max_bytes {
+            return .Err("upload: file '${label}' exceeds ${std.text.show(max_bytes)} byte limit")
+        }
+        let remain = (max_bytes + 1) - buf.len()
+        let chunk_len = std.num.min(remain, 65536u64)
+        let n = try {
+            std.sys.Fs.read_at(fd, offset, chunk_len, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("upload: failed to read '${label}'"),
+        }
+        if n == 0 { break }
+        offset = offset + n
+    }
+    if buf.len() > max_bytes {
+        return .Err("upload: file '${label}' exceeds ${std.text.show(max_bytes)} byte limit")
+    }
+    .Ok(buf)
+}
+
+fn read_regular_file_capped(
+    resolved: str,
+    label: str,
+    max_bytes: u64,
+) -> std.Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    // Open with O_RDONLY | O_NONBLOCK | O_NOFOLLOW to reject final-component symlink swaps and FIFOs.
+    let fd = try {
+        std.sys.Fs.open(resolved, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("upload: failed to open '${resolved}'"),
+    }
+    let res = read_regular_fd_capped(fd, label, max_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+/// Validates `target` against `roots`, checks regular-file & size cap, reads bytes, returns base64 upload entry.
+pub fn read_sandboxed_upload(
+    target: str,
+    default_dir: str,
+    roots: [str],
+) -> std.Result<SandboxedUploadFile, str> needs { std.sys.Fs } {
+    let resolved = resolve_sandboxed_path(target, default_dir, roots)?
+    let raw = read_regular_file_capped(resolved, target, MAX_UPLOAD_RAW_BYTES)?
+    let parts = resolved.split("/")
+    let name = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "upload.bin" }
+    .Ok(SandboxedUploadFile {
+        name: name.clone(),
+        mime_type: infer_mime_type(name),
+        base64: std.enc.base64_str(raw.view_of(), .Standard),
+    })
+}

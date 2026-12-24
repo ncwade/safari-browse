@@ -1,0 +1,257 @@
+namespace sb.core;
+
+/// Tool surface category.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ToolCategory {
+    Page,
+    Capture,
+    Relay,
+}
+
+/// Complete specification of a tool including its JSON input schema.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolSpec {
+    name: str,
+    description: str,
+    input_schema: str,
+    category: ToolCategory,
+    read_only: bool = false,
+    destructive: bool = false,
+    idempotent: bool = false,
+    open_world: bool = true,
+    supported: bool = true,
+}
+
+/// Returns all tool specifications matching `anomalyco/browse`.
+pub fn all_tool_specs() -> Vec<ToolSpec> {
+    [
+        // --- Page tools ---
+        ToolSpec {
+            name: "navigate",
+            description: "Navigate a tab to a URL, or go back/forward/reload in history.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"],"description":"Tab ID or name"},"id":{"type":["string","integer"],"description":"Alias for tab ID"},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"url":{"type":"string","description":"Destination URL"},"action":{"type":"string","enum":["goto","back","forward","reload"],"description":"Navigation action (default: goto)"},"waitUntil":{"type":"string","enum":["commit","domcontentloaded","load","networkidle"],"description":"Lifecycle wait condition"},"hard":{"type":"boolean","description":"Bypass cache when reloading"},"timeoutMs":{"type":"integer","minimum":0},"readOnly":{"type":"boolean"},"allowedOrigins":{"type":"array","items":{"type":"string"}},"group":{"type":"string"},"keepVisible":{"type":"boolean"},"keepOpen":{"type":"boolean"}},"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "snapshot",
+            description: "Capture an accessibility snapshot of the page with element refs in a single batched round trip.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"maxNodes":{"type":"integer","minimum":1,"maximum":10000},"frame":{"type":"integer","minimum":0},"settle":{"type":"boolean"},"includeUrls":{"type":"boolean"}},"additionalProperties":false}"#,
+            category: .Page,
+            read_only: true,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "click",
+            description: "Click an element by snapshot ref or selector.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"button":{"type":"string","enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3},"modifiers":{"type":"array","items":{"type":"string"}},"timeoutMs":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "fill",
+            description: "Replace the value of an input, textarea, or contenteditable element.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"checked":{"type":"boolean"},"fields":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"checked":{"type":"boolean"}},"additionalProperties":false}},"clear":{"type":"boolean"},"timeoutMs":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+            category: .Page,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "type",
+            description: "Type text sequentially into the focused or targeted element.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"delayMs":{"type":"integer","minimum":0},"submit":{"type":"boolean"}},"required":["text"],"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "press",
+            description: "Press a keyboard key or shortcut combination (e.g. Enter, Escape, Meta+a).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"key":{"type":"string"},"modifiers":{"type":"array","items":{"type":"string"}}},"required":["key"],"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "select",
+            description: "Select one or more options in a <select> element.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"values":{"type":"array","items":{"type":"string"}},"value":{"type":"string"}},"additionalProperties":false}"#,
+            category: .Page,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "hover",
+            description: "Move the pointer over an element.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"additionalProperties":false}"#,
+            category: .Page,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "drag",
+            description: "Drag from a source element or point to a target element or point.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"from":{"oneOf":[{"type":"string"},{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"additionalProperties":false}]},"to":{"oneOf":[{"type":"string"},{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"additionalProperties":false}]},"fromRef":{"type":"string"},"toRef":{"type":"string"},"fromX":{"type":"number"},"fromY":{"type":"number"},"toX":{"type":"number"},"toY":{"type":"number"},"steps":{"type":"integer","minimum":1}},"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "scroll",
+            description: "Scroll the window or an element by delta or direction.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"direction":{"type":"string","enum":["up","down","left","right","top","bottom"]},"deltaX":{"type":"number"},"deltaY":{"type":"number"},"amount":{"type":"number"}},"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "eval",
+            description: "Evaluate JavaScript in the page MAIN world (isolated world is refused on Safari).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"expression":{"type":"string"},"ref":{"type":"string"},"selector":{"type":"string"},"arg":{"description":"JSON value passed to the evaluated function; when passed without ref/selector, the function is invoked as (null, arg)"},"frame":{"type":"integer","minimum":0},"world":{"type":"string","enum":["main","isolated"],"description":"Only 'main' is supported on Safari WebExtensions"},"awaitPromise":{"type":"boolean"}},"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "wait_for",
+            description: "Wait for text, selector, ref, URL, or network quiet condition.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"text":{"type":"string"},"selector":{"type":"string"},"ref":{"type":"string"},"url":{"type":"string"},"urlRegex":{"type":"string"},"load":{"type":"boolean"},"state":{"type":"string","enum":["visible","hidden","attached","detached","networkidle"]},"timeoutMs":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+            category: .Page,
+            read_only: true,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "upload",
+            description: "Upload files to an <input type=file> element using DataTransfer (native chooser buttons are refused).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"ref":{"type":"string"},"selector":{"type":"string"},"files":{"oneOf":[{"type":"string"},{"type":"array","items":{"oneOf":[{"type":"string"},{"type":"object","properties":{"name":{"type":"string"},"mimeType":{"type":"string"},"base64":{"type":"string"},"path":{"type":"string"}},"required":["name"]}]}}]}},"required":["files"],"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "webmcp",
+            description: "Discover or invoke WebMCP tools exposed by the current page in MAIN world.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"frame":{"type":"integer","minimum":0},"action":{"type":"string","enum":["list","call"]},"name":{"type":"string"},"input":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
+            category: .Page,
+        },
+        ToolSpec {
+            name: "dialog",
+            description: "Handle browser alert/confirm/prompt dialogs (unsupported on Safari WebExtensions without CDP).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"action":{"type":"string","enum":["accept","dismiss","status"]},"promptText":{"type":"string"}},"required":["action"],"additionalProperties":false}"#,
+            category: .Page,
+            supported: false,
+        },
+        ToolSpec {
+            name: "emulate",
+            description: "Emulate viewport, device metrics, media, or geolocation (unsupported on Safari WebExtensions).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"width":{"type":"integer"},"height":{"type":"integer"},"deviceScaleFactor":{"type":"number"},"colorScheme":{"type":"string","enum":["light","dark","no-preference"]},"userAgent":{"type":"string"}},"additionalProperties":false}"#,
+            category: .Page,
+            idempotent: true,
+            supported: false,
+        },
+        // --- Capture tools ---
+        ToolSpec {
+            name: "screenshot",
+            description: "Capture the active visible tab as a PNG image (opt-in: requires relay allowVisibleCapture setting/env, extension toggle, and active tab).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"labels":{"type":"boolean","description":"Include interactive element label metadata (label, role, text, selector, rect) in the screenshot response"},"maxLabels":{"type":"integer","minimum":1,"maximum":200},"focusTab":{"type":"boolean","description":"Explicitly focus the tab before capturing"},"format":{"type":"string","enum":["png","jpeg"]},"quality":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}"#,
+            category: .Capture,
+            read_only: true,
+            idempotent: true,
+        },
+        ToolSpec {
+            name: "screenshot_diff",
+            description: "Compare two base64-encoded screenshots and report byte-level difference metrics.",
+            input_schema: r#"{"type":"object","properties":{"beforeBase64":{"type":"string"},"afterBase64":{"type":"string"},"threshold":{"type":"number","minimum":0,"maximum":1}},"required":["beforeBase64","afterBase64"],"additionalProperties":false}"#,
+            category: .Capture,
+            read_only: true,
+            idempotent: true,
+            open_world: false,
+        },
+        ToolSpec {
+            name: "network",
+            description: "Observe-only webRequest metadata capture with redaction and filtering (start, status, stop, cancel).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"action":{"type":"string","enum":["start","status","stop","cancel"]},"urlContains":{"type":"string"},"method":{"type":"string"},"resourceType":{"type":"string"},"statusMin":{"type":"integer"},"statusMax":{"type":"integer"},"maxEvents":{"type":"integer","minimum":1,"maximum":5000}},"required":["action"],"additionalProperties":false}"#,
+            category: .Capture,
+            read_only: true,
+        },
+        ToolSpec {
+            name: "console",
+            description: "Capture browser console logs and exceptions (unsupported on Safari WebExtensions without CDP).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"action":{"type":"string","enum":["start","status","stop","clear"]}},"required":["action"],"additionalProperties":false}"#,
+            category: .Capture,
+            read_only: true,
+            supported: false,
+        },
+        ToolSpec {
+            name: "recording",
+            description: "Record screen/video capture of a tab (unsupported on Safari WebExtensions).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"action":{"type":"string","enum":["start","stop","status"]}},"required":["action"],"additionalProperties":false}"#,
+            category: .Capture,
+            supported: false,
+        },
+        // --- Relay tools ---
+        ToolSpec {
+            name: "tabs",
+            description: "List, create, close, release, or show agent-owned or user-lent Safari tabs.",
+            input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","new","close","release","show"]},"tab":{"type":["string","integer"]},"url":{"type":"string"},"group":{"type":"string"},"browser":{"type":"string"},"allowedOrigins":{"type":"array","items":{"type":"string"}},"readOnly":{"type":"boolean"},"keepVisible":{"type":"boolean"},"keepOpen":{"type":"boolean"}},"required":["action"],"additionalProperties":false}"#,
+            category: .Relay,
+        },
+        ToolSpec {
+            name: "handoff",
+            description: "Pause automation and hand a tab to the user for interactive steps (e.g. login or 2FA).",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"message":{"type":"string"},"timeoutMs":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+            category: .Relay,
+        },
+        ToolSpec {
+            name: "demonstrate",
+            description: "Record a user demonstration on a tab for replay or inspection.",
+            input_schema: r#"{"type":"object","properties":{"tab":{"type":["string","integer"]},"browser":{"type":"string","description":"Safari profile name, slug, or ID"},"message":{"type":"string"},"timeoutMs":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+            category: .Relay,
+        },
+        ToolSpec {
+            name: "status",
+            description: "Report relay daemon status, connected Safari profiles, capabilities, and active tabs.",
+            input_schema: r#"{"type":"object","properties":{"browser":{"type":"string"}},"additionalProperties":false}"#,
+            category: .Relay,
+            read_only: true,
+            idempotent: true,
+            open_world: false,
+        },
+        ToolSpec {
+            name: "settings",
+            description: "Read relay settings (read-only for agents; mutate via CLI 'safari-browse set <key> <val>' as the human operator).",
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            category: .Relay,
+            read_only: true,
+            idempotent: true,
+            open_world: false,
+        },
+    ]
+}
+
+pub fn find_tool_spec(name: str) -> Option<ToolSpec> {
+    let specs = all_tool_specs()
+    for s in specs.view_of() {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Returns true for tools dispatched directly as `frame.rpc` calls.
+pub fn is_frame_rpc_tool(name: str) -> bool {
+    match name {
+        "click" | "fill" | "type" | "press" | "select" | "hover" | "drag" | "scroll" | "wait_for" => true,
+        _ => false,
+    }
+}
+
+/// Returns the honest `DriverError.Unsupported` error for tools unavailable on Safari WebExtensions.
+pub fn unsupported_tool_error(name: str) -> DriverError {
+    match name {
+        "dialog" => DriverError.Unsupported {
+            feature: "dialog",
+            message: "dialog handling is unsupported on Safari WebExtensions (no CDP Page.handleJavaScriptDialog API)",
+        },
+        "emulate" => DriverError.Unsupported {
+            feature: "emulate",
+            message: "device/viewport/media emulation is unsupported on Safari WebExtensions (no CDP Emulation domain)",
+        },
+        "console" => DriverError.Unsupported {
+            feature: "console",
+            message: "browser console capture is unsupported on Safari WebExtensions (no CDP Runtime.consoleAPICalled API)",
+        },
+        "recording" => DriverError.Unsupported {
+            feature: "recording",
+            message: "video/screen recording is unsupported on Safari WebExtensions",
+        },
+        _ => DriverError.Unsupported {
+            feature: name.clone(),
+            message: "tool '$name' is unsupported on Safari WebExtensions",
+        },
+    }
+}

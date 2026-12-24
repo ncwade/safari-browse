@@ -1,0 +1,290 @@
+namespace sb.relay;
+
+pub const DEFAULT_OVERLAY_TIMEOUT_MS: u64 = 300000;
+pub const MAX_OVERLAY_TIMEOUT_MS: u64 = 3600000;
+pub const MAX_OVERLAY_REINSTALL_FAILURES: u64 = 3;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OverlayPackagedParams {
+    action: str,
+    script: str,
+    tab_id: i64,
+    await_promise: bool,
+    @std.Json(raw: true)
+    args: str,
+}
+
+@derive(std.Json)
+struct DemonstrateResultJson {
+    ok: bool,
+    outcome: str,
+    @std.Json(raw: true)
+    steps: str,
+}
+
+fn clamp_overlay_timeout_ms(c: std.json.Cursor) -> u64 {
+    let raw_ms = sb.core.u64_or(c, "timeoutMs", DEFAULT_OVERLAY_TIMEOUT_MS)
+    if raw_ms == 0 { return DEFAULT_OVERLAY_TIMEOUT_MS }
+    std.num.min(raw_ms, MAX_OVERLAY_TIMEOUT_MS)
+}
+
+fn unwrap_json_scalar_string(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("\"") && t.ends_with("\"") {
+        let c = std.json.Cursor.new(std.bytes.of_str(t))
+        return c.as_str() ?? t.clone()
+    }
+    t.clone()
+}
+
+fn push_steps_from_array(arr_raw: str, mut steps: Vec<str>) {
+    if !arr_raw.trim().starts_with("[") { return }
+    let ac = std.json.Cursor.new(std.bytes.of_str(arr_raw))
+    while (ac.next_elem() ?? .None) is .Some(el) {
+        let eraw = sb.core.raw_str(el, "")
+        if !eraw.is_empty() { steps.push(eraw) }
+    }
+}
+
+fn build_overlay_packaged_params(
+    tid: i64,
+    script: str,
+    args_json: str,
+    await_promise: bool,
+) -> str {
+    std.json.encode(OverlayPackagedParams {
+        action: "packaged",
+        script: script.clone(),
+        tab_id: tid,
+        await_promise: await_promise,
+        args: if args_json.is_empty() { "[]" } else { args_json.clone() },
+    })
+}
+
+fn build_demonstrate_result_json(outcome: str, steps: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    while i < steps.len() {
+        if i > 0 { b.push_byte(44) }
+        b.push_str(steps[i])
+        i = i + 1
+    }
+    b.push_byte(93)
+    std.json.encode(DemonstrateResultJson {
+        ok: true,
+        outcome: outcome.clone(),
+        steps: b.to_str() ?? "[]",
+    })
+}
+
+fn overlay_scalar_outcome(scalar: str) -> Option<str> {
+    match scalar {
+        "continue" | "cancel" | "timeout" => .Some(scalar.clone()),
+        _ => .None,
+    }
+}
+
+fn should_skip_overlay_cleanup(err_opt: Option<sb.core.DriverError>) -> bool {
+    match err_opt {
+        .Some(.Refused { .. }) => true,
+        _ => false,
+    }
+}
+
+fn is_fatal_overlay_err(e: sb.core.DriverError) -> bool {
+    match e {
+        .Refused { .. } | .Closed { .. } => true,
+        _ => false,
+    }
+}
+
+fn run_overlay_flow(
+    mut rs: Server,
+    pid: str,
+    tid: i64,
+    tool_name: str,
+    message: str,
+    wait_ms: u64,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let is_demo = tool_name == "demonstrate"
+    let deadline_mono_ms = now_ms() + wait_ms
+    let deadline_epoch_ms = wall_ms() + wait_ms
+    let oid = "${tool_name}-${std.text.show(wall_ms())}"
+
+    let install_args = "[${sb.core.json_quote(oid)},${sb.core.json_quote(message)},${std.text.show(deadline_epoch_ms)}]"
+    let install_handoff = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_HANDOFF_INSTALL, install_args, false)
+    if live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, install_handoff, 15000) is .Err(e) {
+        return drv_err_res(e)
+    }
+    if is_demo {
+        let install_demo = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_INSTALL, "[${sb.core.json_quote(oid)}]", false)
+        if live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, install_demo, 15000) is .Err(e) {
+            let rm_h = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_HANDOFF_REMOVE, "[${sb.core.json_quote(oid)}]", false)
+            let _ = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, rm_h, 5000)
+            return drv_err_res(e)
+        }
+    }
+
+    let outcome = "timeout"
+    let steps: Vec<str> = []
+    let rpc_err: Option<sb.core.DriverError> = .None
+    let unexpected_count: u64 = 0
+    let reinstall_failures: u64 = 0
+    let demo_needs_reinstall = false
+
+    loop {
+        let cur_ms = now_ms()
+        if cur_ms >= deadline_mono_ms {
+            break
+        }
+        let rem_ms = deadline_mono_ms - cur_ms
+
+        if is_demo && demo_needs_reinstall {
+            let origin_err: Option<sb.core.DriverError> = try {
+                let _ = check_tab_live_origin(mut rs, pid, tid, true, .None)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if origin_err is .Some(e) {
+                rpc_err = .Some(e)
+                break
+            }
+            let install_demo = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_INSTALL, "[${sb.core.json_quote(oid)}]", false)
+            match live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, install_demo, 5000) {
+                .Ok(_) => {
+                    demo_needs_reinstall = false
+                    reinstall_failures = 0
+                }
+                .Err(e) => {
+                    if is_fatal_overlay_err(e) {
+                        rpc_err = .Some(e)
+                        break
+                    }
+                    reinstall_failures = reinstall_failures + 1
+                    if reinstall_failures >= MAX_OVERLAY_REINSTALL_FAILURES {
+                        rpc_err = .Some(e)
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(std.num.min(rem_ms, 200u64).to_i64()))
+                    continue
+                }
+            }
+        }
+
+        if is_demo {
+            let take_ms = std.num.min(rem_ms, 200u64)
+            let take_params = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_TAKE, "[${sb.core.json_quote(oid)},${std.text.show(take_ms)}]", true)
+            match live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, take_params, take_ms + 5000) {
+                .Ok(traw) => push_steps_from_array(extract_result_value_raw(traw), mut steps),
+                .Err(e) => if is_fatal_overlay_err(e) {
+                    rpc_err = .Some(e)
+                    break
+                },
+            }
+        }
+
+        let wait_cap: u64 = if is_demo { 1000 } else { 2000 }
+        let poll_ms = std.num.min(rem_ms, wait_cap)
+        let poll_params = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_HANDOFF_WAIT, "[${sb.core.json_quote(oid)},${std.text.show(poll_ms)}]", true)
+        match live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, poll_params, poll_ms + 5000) {
+            .Ok(raw) => {
+                let val_raw = extract_result_value_raw(raw)
+                let trimmed = val_raw.trim()
+                if trimmed == "null" {
+                    unexpected_count = 0
+                    // Tab may have navigated; verify live origin before re-installing overlay and avoid tight-looping.
+                    let origin_err: Option<sb.core.DriverError> = try {
+                        let _ = check_tab_live_origin(mut rs, pid, tid, true, .None)?
+                        .None
+                    } catch {
+                        e => .Some(e),
+                    }
+                    if origin_err is .Some(e) {
+                        rpc_err = .Some(e)
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    let install_err: Option<sb.core.DriverError> = .None
+                    if live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, install_handoff, 5000) is .Err(e) {
+                        if is_fatal_overlay_err(e) {
+                            rpc_err = .Some(e)
+                            break
+                        }
+                        install_err = .Some(e)
+                    }
+                    if is_demo && install_err.is_none() {
+                        let install_demo = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_INSTALL, "[${sb.core.json_quote(oid)}]", false)
+                        match live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, install_demo, 5000) {
+                            .Ok(_) => demo_needs_reinstall = false,
+                            .Err(e) => {
+                                if is_fatal_overlay_err(e) {
+                                    rpc_err = .Some(e)
+                                    break
+                                }
+                                demo_needs_reinstall = true
+                                install_err = .Some(e)
+                            }
+                        }
+                    }
+                    if install_err is .Some(e) {
+                        reinstall_failures = reinstall_failures + 1
+                        if reinstall_failures >= MAX_OVERLAY_REINSTALL_FAILURES {
+                            rpc_err = .Some(e)
+                            break
+                        }
+                    } else {
+                        reinstall_failures = 0
+                    }
+                    continue
+                }
+                let scalar = unwrap_json_scalar_string(trimmed)
+                if scalar == "pending" {
+                    unexpected_count = 0
+                    continue
+                }
+                if overlay_scalar_outcome(scalar) is .Some(done_out) {
+                    outcome = done_out
+                    break
+                }
+                unexpected_count = unexpected_count + 1
+                if unexpected_count >= 3 {
+                    rpc_err = .Some(sb.core.DriverError.Protocol {
+                        message: "unexpected handoff-wait response: ${trimmed}",
+                    })
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(std.num.min(rem_ms, 200u64).to_i64()))
+            }
+            .Err(e) => {
+                rpc_err = .Some(e)
+                break
+            }
+        }
+    }
+
+    if !should_skip_overlay_cleanup(rpc_err) {
+        if is_demo {
+            let final_take = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_TAKE, "[${sb.core.json_quote(oid)},0]", true)
+            if live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, final_take, 5000) is .Ok(fraw) {
+                push_steps_from_array(extract_result_value_raw(fraw), mut steps)
+            }
+            let rm_d = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_DEMONSTRATE_REMOVE, "[${sb.core.json_quote(oid)}]", false)
+            let _ = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, rm_d, 5000)
+        }
+        let rm_h = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_HANDOFF_REMOVE, "[${sb.core.json_quote(oid)}]", false)
+        let _ = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, rm_h, 5000)
+    }
+
+    if rpc_err is .Some(e) {
+        return drv_err_res(e)
+    }
+    let out_json = if is_demo {
+        build_demonstrate_result_json(outcome, steps.view_of())
+    } else {
+        "{\"ok\":true,\"outcome\":${sb.core.json_quote(outcome)}}"
+    }
+    ok_res(out_json, out_json, .Some(tid))
+}

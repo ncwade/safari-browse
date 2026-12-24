@@ -1,0 +1,90 @@
+namespace sb.transport;
+
+pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 25000
+pub const MAX_RPC_TIMEOUT_MS: u64 = 3600000
+
+/// Clamps an RPC timeout (0 selects `DEFAULT_RPC_TIMEOUT_MS`, max `MAX_RPC_TIMEOUT_MS`).
+pub fn clamp_rpc_timeout_ms(timeout_ms: u64) -> u64 {
+    let raw = if timeout_ms > 0 { timeout_ms } else { DEFAULT_RPC_TIMEOUT_MS }
+    std.num.min(raw, MAX_RPC_TIMEOUT_MS)
+}
+
+/// Formats WebExtension errors with actionable Safari permission guidance.
+pub fn format_safari_error(method: str, code: str, message: str) -> sb.core.DriverError {
+    let lower = std.text.ascii_lower_str(message)
+    let base = sb.core.DriverError.from_rpc(code, message)
+
+    if lower.contains("cannot access contents of url")
+        || lower.contains("host permission")
+        || lower.contains("missing permission")
+        || lower.contains("site permission")
+    {
+        return sb.core.DriverError.Refused {
+            message: "Safari blocked '$method': $message. Grant website access in Safari Settings -> Extensions -> Safari Browse -> Websites (Allow).",
+        }
+    }
+
+    if method == "tabs.screenshot"
+        && (lower.contains("active") || lower.contains("visible") || lower.contains("capturevisibletab"))
+    {
+        return sb.core.DriverError.Refused {
+            message: "Safari screenshot refused: $message. Ensure allowVisibleCapture is enabled and the target tab is active in its window (or pass focusTab: true).",
+        }
+    }
+
+    if method == "frame.evalMain"
+        && (lower.contains("world") || lower.contains("main") || lower.contains("scripting"))
+    {
+        return sb.core.DriverError.Refused {
+            message: "Safari evalMain failed: $message. Only MAIN world execution is supported; verify Safari 17+ (macOS 14.0+) extension scripting permission.",
+        }
+    }
+
+    if lower.contains("extension context invalidated") || lower.contains("no receiving end") {
+        return sb.core.DriverError.Stale {
+            message: "Safari tab frame detached during '$method': $message. Take a fresh snapshot and retry.",
+        }
+    }
+
+    base
+}
+
+/// Enqueues an RPC on `hub` and pumps `UnixServer` until the matching reply arrives or `timeout_ms` expires.
+/// Leaves accepted events queued on `hub` so the caller can ingest them.
+pub fn Hub.call_rpc_live(
+    mut hub: Hub,
+    mut srv: UnixServer,
+    profile_query: str,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError } {
+    let profile = hub.resolve_profile(profile_query)?
+    let pid = profile.profile_id
+    let req_id = hub.enqueue_rpc(pid, method, params_json)?
+    let effective_timeout = clamp_rpc_timeout_ms(timeout_ms)
+    let start_ms = std.sys.Clock.now() / 1000000
+    let deadline_ms = start_ms + effective_timeout
+
+    loop {
+        let now_ms = std.sys.Clock.now() / 1000000
+        let did_unix = srv.accept_one(mut hub, now_ms)
+        let _ = srv.flush_waiters(mut hub, now_ms)
+
+        if hub.take_reply(pid, req_id) is .Some(reply) {
+            if reply.ok {
+                return reply.result_json
+            }
+            fail format_safari_error(method, reply.error_code, reply.error_message)
+        }
+        if now_ms >= deadline_ms {
+            let _ = hub.purge_pending_rpc(pid, req_id)
+            fail sb.core.DriverError.Timeout {
+                message: "timed out after ${effective_timeout}ms waiting for Safari RPC '$method' ($req_id)",
+            }
+        }
+        if !did_unix {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}

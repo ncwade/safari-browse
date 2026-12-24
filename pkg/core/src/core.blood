@@ -1,0 +1,88 @@
+namespace sb.core;
+
+pub const VERSION: str = "0.1.0"
+
+/// Typed driver error enum matching anomalyco/browse contracts.
+@derive(std.Eq, std.Show)
+pub enum DriverError {
+    Closed { message: str },
+    Stale { message: str },
+    Navigation { message: str },
+    Refused { message: str },
+    Unsupported { feature: str, message: str },
+    Timeout { message: str },
+    NoDialog { message: str },
+    Protocol { message: str },
+}
+
+pub fn DriverError.code(err: DriverError) -> str {
+    match err {
+        DriverError.Closed { .. } => "closed",
+        DriverError.Stale { .. } => "stale",
+        DriverError.Navigation { .. } => "navigation",
+        DriverError.Refused { .. } => "refused",
+        DriverError.Unsupported { .. } => "unsupported",
+        DriverError.Timeout { .. } => "timeout",
+        DriverError.NoDialog { .. } => "no_dialog",
+        DriverError.Protocol { .. } => "protocol",
+    }
+}
+
+pub fn DriverError.message(err: DriverError) -> str {
+    match err {
+        DriverError.Closed { message } => message.clone(),
+        DriverError.Stale { message } => message.clone(),
+        DriverError.Navigation { message } => message.clone(),
+        DriverError.Refused { message } => message.clone(),
+        DriverError.Unsupported { message, .. } => message.clone(),
+        DriverError.Timeout { message } => message.clone(),
+        DriverError.NoDialog { message } => message.clone(),
+        DriverError.Protocol { message } => message.clone(),
+    }
+}
+
+pub fn DriverError.from_rpc(code: str, message: str) -> DriverError {
+    match code {
+        "closed" | "CLOSED" | "tab_closed" | "disconnected" | "DISCONNECTED" => DriverError.Closed { message: message.clone() },
+        "stale" | "STALE" | "stale_ref" | "detached" | "not_found" | "NOT_FOUND" => DriverError.Stale { message: message.clone() },
+        "navigation" | "NAVIGATION" | "nav_error" => DriverError.Navigation { message: message.clone() },
+        "refused" | "REFUSED" | "permission_denied" | "forbidden" => DriverError.Refused { message: message.clone() },
+        "unsupported" | "UNSUPPORTED" | "not_supported" => DriverError.Unsupported { feature: "safari", message: message.clone() },
+        "timeout" | "TIMEOUT" | "timed_out" => DriverError.Timeout { message: message.clone() },
+        "no_dialog" | "NO_DIALOG" => DriverError.NoDialog { message: message.clone() },
+        _ => DriverError.Protocol { message: message.clone() },
+    }
+}
+
+@derive(std.Json)
+priv struct DriverErrorWire {
+    code: str,
+    @std.Json(omit_empty: true)
+    feature: Option<str> = .None,
+    message: str,
+}
+
+pub fn DriverError.to_json(err: DriverError) -> str {
+    let feature: Option<str> = match err {
+        DriverError.Unsupported { feature, .. } => .Some(feature.clone()),
+        _ => .None,
+    }
+    std.json.encode(DriverErrorWire {
+        code: err.code(),
+        feature,
+        message: err.message(),
+    })
+}
+
+/// Profile metadata advertised during the WebExtension `hello` handshake.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileInfo {
+    profile_id: str,
+    profile_name: str,
+    browser: str,
+    browser_version: str,
+    capabilities: Vec<str>,
+    helpers_version: str,
+    connected: bool,
+    last_seen_ms: u64,
+}

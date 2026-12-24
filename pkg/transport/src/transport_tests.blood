@@ -1,0 +1,494 @@
+namespace sb.transport;
+
+test "parse and encode wire protocol frames" {
+    let hello = r#"{"type":"hello","profileId":"p1","profileName":"Work Safari","browser":"Safari","browserVersion":"18.3","capabilities":["evalMain","webRequest","upload","visibleCapture"],"helpersVersion":"safari-webext-v1"}"#
+    let parsed = parse_inbound_line(hello)?
+    match parsed {
+        InboundMsg.Hello { profile_id, profile_name, browser, capabilities, helpers_version, .. } => {
+            assert profile_id == "p1"
+            assert profile_name == "Work Safari"
+            assert browser == "Safari"
+            assert capabilities.len() == 4
+            assert helpers_version == "safari-webext-v1"
+        },
+        _ => assert false,
+    }
+
+    let ok_reply = r#"{"type":"reply","profileId":"p1","id":"req-1","ok":true,"result":{"url":"https://example.com"}}"#
+    match parse_inbound_line(ok_reply)? {
+        InboundMsg.ReplyOk { profile_id, id, result_json } => {
+            assert profile_id == "p1"
+            assert id == "req-1"
+            assert result_json.contains("example.com")
+        },
+        _ => assert false,
+    }
+
+    let err_reply = r#"{"type":"reply","profileId":"p1","id":"req-2","ok":false,"error":{"code":"refused","message":"blocked"}}"#
+    match parse_inbound_line(err_reply)? {
+        InboundMsg.ReplyErr { code, message, .. } => {
+            assert code == "refused"
+            assert message == "blocked"
+        },
+        _ => assert false,
+    }
+
+    let evt = r#"{"type":"event","profileId":"p1","seq":42,"event":"nav.completed","params":{"tabId":7}}"#
+    match parse_inbound_line(evt)? {
+        InboundMsg.Event { seq, event, params_json, .. } => {
+            assert seq == 42
+            assert event == "nav.completed"
+            assert params_json.contains(r#""tabId":7"#)
+        },
+        _ => assert false,
+    }
+
+    assert encode_hello_ok("p1", "Work") == r#"{"type":"hello_ok","browserId":"p1","browserName":"Work"}"#
+    assert encode_rpc("req-1", "tabs.list", "{}") == r#"{"type":"rpc","id":"req-1","method":"tabs.list","params":{}}"#
+    assert encode_rpc("req-2", "tabs.list", "") == r#"{"type":"rpc","id":"req-2","method":"tabs.list","params":{}}"#
+    assert encode_rpc("req-3", "tabs.nav", r#"{"url":"https://a.test"}"#) == r#"{"type":"rpc","id":"req-3","method":"tabs.nav","params":{"url":"https://a.test"}}"#
+    assert encode_noop() == r#"{"type":"noop"}"#
+    assert encode_ack() == r#"{"type":"ack"}"#
+    assert encode_error_reply("refused", "blocked \"host\"") == r#"{"type":"error","error":{"code":"refused","message":"blocked \"host\""}}"#
+}
+
+test "multi-profile registry, long-poll RPC correlation, and monotonic seq" {
+    let hub = Hub.new()
+
+    // Register two profiles
+    let h1 = "{\"type\":\"hello\",\"profileId\":\"work-1\",\"profileName\":\"Work\",\"browser\":\"Safari\",\"browserVersion\":\"18.3\",\"capabilities\":[\"evalMain\",\"webRequest\"],\"helpersVersion\":\"safari-webext-v1\"}"
+    let h2 = "{\"type\":\"hello\",\"profileId\":\"pers-1\",\"profileName\":\"Personal\",\"browser\":\"Safari\",\"browserVersion\":\"18.3\",\"capabilities\":[\"evalMain\",\"visibleCapture\"],\"helpersVersion\":\"safari-webext-v1\"}"
+    match hub.handle_line(h1, 1000) {
+        HandleAction.Reply { json } => assert json.contains("\"browserId\":\"work-1\""),
+        _ => assert false,
+    }
+    match hub.handle_line(h2, 1000) {
+        HandleAction.Reply { json } => assert json.contains("\"browserId\":\"pers-1\""),
+        _ => assert false,
+    }
+
+    assert hub.connected_count() == 2
+    assert hub.resolve_profile_id("work")? == "work-1"
+    assert hub.resolve_profile_id("personal")? == "pers-1"
+
+    // Poll with empty queue parks waiter
+    let poll = "{\"type\":\"poll\",\"profileId\":\"work-1\",\"timeoutMs\":5000}"
+    match hub.handle_line(poll, 1100) {
+        HandleAction.WaitPoll { profile_id, timeout_ms } => {
+            assert profile_id == "work-1"
+            assert timeout_ms == 5000
+        },
+        _ => assert false,
+    }
+
+    // Enqueue RPC for work-1; personal stays empty
+    let req_id = hub.enqueue_rpc("work-1", "tabs.list", "{}")?
+    assert hub.has_pending_rpc("work-1")
+    assert !hub.has_pending_rpc("pers-1")
+
+    match hub.handle_line(poll, 1200) {
+        HandleAction.Reply { json } => {
+            assert json.contains("\"type\":\"rpc\"")
+            assert json.contains(req_id)
+            assert json.contains("\"tabs.list\"")
+        },
+        _ => assert false,
+    }
+
+    // Record reply and correlate by req_id
+    let reply_line = "{\"type\":\"reply\",\"profileId\":\"work-1\",\"id\":\"${req_id}\",\"ok\":true,\"result\":[{\"id\":1}]}"
+    match hub.handle_line(reply_line, 1300) {
+        HandleAction.Reply { json } => assert json == "{\"type\":\"ack\"}",
+        _ => assert false,
+    }
+    let got = hub.take_reply("work-1", req_id)
+    assert got.is_some()
+    if got is .Some(r) {
+        assert r.ok
+        assert r.result_json.contains("\"id\":1")
+    }
+    // Second take returns None
+    assert hub.take_reply("work-1", req_id).is_none()
+
+    // Monotonic event sequence checking
+    assert hub.record_event("work-1", 1, "tab.created", "{\"tabId\":1}", 1400)
+    assert !hub.record_event("work-1", 1, "tab.created", "{\"tabId\":1}", 1401)
+    assert !hub.record_event("work-1", 0, "tab.created", "{\"tabId\":1}", 1402)
+    assert hub.record_event("work-1", 5, "nav.completed", "{\"tabId\":1}", 1403)
+    assert hub.rejected_event_count() == 2
+    let evts = hub.drain_events()
+    assert evts.len() == 2
+    assert evts[0].seq == 1
+    assert evts[1].seq == 5
+
+    // Stale profile pruning
+    let pruned = hub.prune_stale_profiles(100000, 30000)
+    assert pruned == 2
+    assert hub.connected_count() == 0
+}
+
+test "bounded line rejects oversized frames" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"hello\",\"profileId\":\"")
+    let i: u64 = 0
+    while i < 16800000 {
+        b.push_byte(97)
+        i = i + 1
+    }
+    b.push_str("\"}")
+    let huge = b.to_str() ?? ""
+    let fail_code = try {
+        let _ = parse_inbound_line(huge)?
+        "none"
+    } catch {
+        e => e.code(),
+    }
+    assert fail_code == "protocol"
+}
+
+test "unix socket listener enforces mode 0600, peer uid, and unlinks on close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "sb-tp")?
+        defer tmp.close_quiet()
+        let sock_path = tmp.join("t.sock")?
+
+        let srv = UnixServer.bind(sock_path)?
+        {
+            defer srv.close()
+            let st = std.sys.Fs.stat(sock_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+
+            let hub = Hub.new()
+            let client = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move client)
+            let hello = r#"{"type":"hello","profileId":"sock-p1","profileName":"Test","browser":"Safari","browserVersion":"18.3","capabilities":["evalMain"],"helpersVersion":"safari-webext-v1"}"#
+            write_line(client, hello)?
+
+            let served = srv.accept_one(mut hub, 2000)
+            assert served
+
+            let resp = read_bounded_line(client, MAX_LINE_BYTES)?
+            assert resp.is_some()
+            if resp is .Some(line) {
+                assert line.contains(r#""type":"hello_ok""#)
+                assert line.contains(r#""browserId":"sock-p1""#)
+            }
+            assert hub.connected_count() == 1
+        }
+
+        let still_there = std.sys.Fs.exists(sock_path)?
+        assert !still_there
+    }
+}
+
+test "discover_app_group_socket selects deterministic .com.ncwade.safari-browse container or falls back" {
+    provide { std.sys.Host } {
+        // Note: TempDir paths (~57 bytes) + "/Library/Group Containers/AAA1234567.com.ncwade.safari-browse/s.sock"
+        // (66 bytes) exceed macOS MAX_UNIX_SOCKET_PATH (104 bytes), so this test uses a short /tmp path.
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/sb-ag-${pid}"
+        let gc = std.path.join(base, "Library/Group Containers")
+        let d_b = std.path.join(gc, "ZZZ1234567.com.ncwade.safari-browse")
+        let d_a = std.path.join(gc, "AAA1234567.com.ncwade.safari-browse")
+        let d_other = std.path.join(gc, "com.example.other")
+        defer {
+            let _ = try std.sys.Fs.remove_tree(base)
+        }
+
+        // No Group Containers directory -> None (falls back to ~/.local/state/safari-browse/relay.sock)
+        assert discover_app_group_socket(base).is_none()
+        let fallback = resolve_socket_path_from(.None, .Some(base.clone()))?
+        assert fallback == "${base}/.local/state/safari-browse/relay.sock"
+
+        std.sys.Fs.make_dir_all(d_other)?
+        assert discover_app_group_socket(base).is_none()
+
+        std.sys.Fs.make_dir_all(d_b)?
+        std.sys.Fs.make_dir_all(d_a)?
+        let found = discover_app_group_socket(base)
+        assert found is .Some(p) && p == "${d_a}/s.sock"
+
+        // Existing socket in later container wins over empty earlier container
+        let sock_b = "${d_b}/s.sock"
+        let srv_b = UnixServer.bind(sock_b)?
+        {
+            defer srv_b.close()
+            let found_ex = discover_app_group_socket(base)
+            assert found_ex is .Some(p) && p == sock_b
+            let found_live = discover_active_app_group_socket(base)
+            assert found_live is .Some(p) && p == sock_b
+        }
+    }
+}
+
+test "re-hello resets seq and queues, purge, requeue_front, and reply cap" {
+    let hub = Hub.new()
+    let caps: Vec<str> = ["evalMain"]
+    let _ = hub.register_hello(
+        HelloInfo {
+            profile_id: "p1",
+            profile_name: "Work",
+            browser: "Safari",
+            browser_version: "18.3",
+            capabilities: caps.clone(),
+            helpers_version: "safari-webext-v1",
+        },
+        1000,
+    )
+
+    let r1 = hub.enqueue_rpc("p1", "tabs.list", "{}")?
+    let r2 = hub.enqueue_rpc("p1", "tabs.list", "{\"tabId\":\"1\"}")?
+    assert hub.record_event("p1", 10, "tab.created", "{\"tabId\":1}", 1010)
+    assert hub.record_reply("p1", r1, true, "{\"ok\":true}", "", "", 1020)
+
+    // Requeue at front puts r_front before r2
+    let popped = hub.take_next_rpc("p1")
+    assert popped.is_some()
+    if popped is .Some(rpc) {
+        assert rpc.id == r1
+        hub.requeue_rpc_front("p1", move rpc)
+    }
+    if hub.take_next_rpc("p1") is .Some(first_again) {
+        assert first_again.id == r1
+    } else {
+        assert false
+    }
+
+    // Purge removes queued r2
+    assert hub.purge_pending_rpc("p1", r2)
+    assert !hub.has_pending_rpc("p1")
+
+    // Re-hello resets seq tracking, pending RPCs, and replies
+    let _ = hub.enqueue_rpc("p1", "tabs.list", "{}")?
+    let _ = hub.record_reply("p1", "stale-r", true, "{}", "", "", 1030)
+    let _ = hub.register_hello(
+        HelloInfo {
+            profile_id: "p1",
+            profile_name: "Work",
+            browser: "Safari",
+            browser_version: "18.3",
+            capabilities: caps.clone(),
+            helpers_version: "safari-webext-v1",
+        },
+        2000,
+    )
+    assert !hub.has_pending_rpc("p1")
+    assert hub.take_reply("p1", "stale-r").is_none()
+    assert hub.record_event("p1", 1, "tab.created", "{\"tabId\":2}", 2010)
+
+    // Reply cap evicts oldest entries beyond MAX_REPLIES_PER_PROFILE
+    let i: u64 = 0
+    while i < 140 {
+        assert hub.record_reply("p1", "cap-${i}", true, "{}", "", "", 3000 + i)
+        i = i + 1
+    }
+    assert hub.take_reply("p1", "cap-0").is_none()
+    assert hub.take_reply("p1", "cap-11").is_none()
+    assert hub.take_reply("p1", "cap-12").is_some()
+    assert hub.take_reply("p1", "cap-139").is_some()
+}
+
+test "bind refuses live daemon, stale poll replaced, and new parent dir mode 0700" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "sb-sec")?
+        defer tmp.close_quiet()
+        let base_dir = tmp.join("sub")?
+        let sock_path = std.path.join(base_dir, "relay.sock")
+
+        let srv = UnixServer.bind(sock_path)?
+        {
+            defer srv.close()
+            let dst = std.sys.Fs.stat(base_dir)?
+            assert (dst.mode & 0o777u16) == 0o700u16
+
+            // Second bind on live socket must fail Refused
+            let second_code = try {
+                let s2 = UnixServer.bind(sock_path)?
+                s2.close()
+                "ok"
+            } catch {
+                e => e.code(),
+            }
+            assert second_code == "refused"
+
+            // Two polls for same profile: second sends noop to stale first waiter
+            let hub = Hub.new()
+            let caps: Vec<str> = ["evalMain"]
+            let _ = hub.register_hello(
+                HelloInfo {
+                    profile_id: "p1",
+                    profile_name: "Work",
+                    browser: "Safari",
+                    browser_version: "18.3",
+                    capabilities: caps,
+                    helpers_version: "safari-webext-v1",
+                },
+                1000,
+            )
+
+            // Drain the closed probe connection left in srv's accept queue by the failed second bind.
+            let _ = srv.accept_one(mut hub, 1050)
+
+            let c1 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c1)
+            write_line(c1, "{\"type\":\"poll\",\"profileId\":\"p1\",\"timeoutMs\":5000}")?
+            assert srv.accept_one(mut hub, 1100)
+
+            let c2 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c2)
+            write_line(c2, "{\"type\":\"poll\",\"profileId\":\"p1\",\"timeoutMs\":5000}")?
+            assert srv.accept_one(mut hub, 1200)
+
+            let stale_resp = read_bounded_line(c1, MAX_LINE_BYTES)?
+            assert stale_resp is .Some(line) && line == "{\"type\":\"noop\"}"
+        }
+    }
+}
+
+test "MAX_LINE_BYTES is 16 MiB, drain_reconnected_profiles, and bounded read timeout" {
+    assert MAX_LINE_BYTES == 16777216
+
+    // Poll timeoutMs is clamped to MAX_POLL_TIMEOUT_MS
+    match parse_inbound_line("{\"type\":\"poll\",\"profileId\":\"p1\",\"timeoutMs\":999999999}")? {
+        InboundMsg.Poll { timeout_ms, .. } => assert timeout_ms == MAX_POLL_TIMEOUT_MS,
+        _ => assert false,
+    }
+
+    // drain_reconnected_profiles records fresh hello and re-hello and clears on drain
+    let hub = Hub.new()
+    let caps: Vec<str> = ["evalMain"]
+    let _ = hub.register_hello(
+        HelloInfo {
+            profile_id: "p1",
+            profile_name: "Work",
+            browser: "Safari",
+            browser_version: "18.3",
+            capabilities: caps.clone(),
+            helpers_version: "safari-webext-v1",
+        },
+        1000,
+    )
+    let _ = hub.register_hello(
+        HelloInfo {
+            profile_id: "p2",
+            profile_name: "Personal",
+            browser: "Safari",
+            browser_version: "18.3",
+            capabilities: caps.clone(),
+            helpers_version: "safari-webext-v1",
+        },
+        1001,
+    )
+    let _ = hub.register_hello(
+        HelloInfo {
+            profile_id: "p1",
+            profile_name: "Work",
+            browser: "Safari",
+            browser_version: "18.3",
+            capabilities: caps.clone(),
+            helpers_version: "safari-webext-v1",
+        },
+        2000,
+    )
+    let reconn = hub.drain_reconnected_profiles()
+    assert reconn.len() == 3
+    assert reconn[0] == "p1" && reconn[1] == "p2" && reconn[2] == "p1"
+    assert hub.drain_reconnected_profiles().is_empty()
+
+    // Bounded read timeout triggers instead of hanging on silent peer
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let code = try {
+            let _ = read_bounded_line_timeout(a, 4096, 60)?
+            "ok"
+        } catch {
+            e => e.code(),
+        }
+        assert code == "timeout"
+
+        // After timeout, read_bounded_line_timeout restored blocking mode on `a`,
+        // and write_line succeeds cleanly on a previously non-blocking fd (`b`).
+        let payload = "{\"type\":\"hello\",\"profileId\":\"p1\",\"data\":\"ok\"}"
+        write_line(b, payload)?
+        let got = read_bounded_line_timeout(a, 4096, 500)?
+        assert got is .Some(line) && line == payload
+
+        // 0ms deadline fails immediately at top of loop even with buffered bytes (prevents trickle bypass)
+        std.sys.Net.send(b, std.bytes.of_str("{\"partial\":").view_of())?
+        let trickle_code = try {
+            let _ = read_bounded_line_timeout(a, 4096, 0)?
+            "ok"
+        } catch {
+            e => e.code(),
+        }
+        assert trickle_code == "timeout"
+    }
+}
+
+test "format_safari_error, resolve_profile, and call_rpc_live timeout clamp" {
+    assert clamp_rpc_timeout_ms(0) == DEFAULT_RPC_TIMEOUT_MS
+    assert clamp_rpc_timeout_ms(500) == 500
+    assert clamp_rpc_timeout_ms(18446744073709551615) == MAX_RPC_TIMEOUT_MS
+
+    let perm = format_safari_error("tabs.navigate", "refused", "Cannot access contents of url https://bank.example")
+    assert perm.code() == "refused" && perm.message().contains("Safari Settings")
+    let stale = format_safari_error("frame.rpc", "error", "Extension context invalidated")
+    assert stale.code() == "stale"
+    let shot = format_safari_error("tabs.screenshot", "refused", "tab is not active")
+    assert shot.code() == "refused" && shot.message().contains("allowVisibleCapture")
+    let eval_e = format_safari_error("frame.evalMain", "refused", "MAIN world scripting failed")
+    assert eval_e.code() == "refused" && eval_e.message().contains("MAIN world")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "sb-rpc")?
+        defer tmp.close_quiet()
+        let sock_path = tmp.join("r.sock")?
+        let srv = UnixServer.bind(sock_path)?
+        defer srv.close()
+        let hub = Hub.new()
+        let _ = hub.register_hello(
+            HelloInfo {
+                profile_id: "p-work",
+                profile_name: "Work",
+                browser: "Safari",
+                browser_version: "18.3",
+                capabilities: ["evalMain"],
+                helpers_version: "safari-webext-v1",
+            },
+            1000,
+        )
+        let info = hub.resolve_profile("work")?
+        assert info.profile_id == "p-work"
+
+        let code = try {
+            let _ = hub.call_rpc_live(mut srv, "work", "tabs.list", "{}", 15)?
+            "ok"
+        } catch {
+            e => e.code(),
+        }
+        assert code == "timeout"
+        assert !hub.has_pending_rpc("p-work")
+    }
+}
+
+test "protocol.json matches transport constants and contract lists" {
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists("protocol.json") ?? false {
+            "protocol.json"
+        } else {
+            "../../protocol.json"
+        }
+        let raw = std.sys.Fs.read_text(path)?
+        let bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(bytes.view_of())
+
+        assert (cur.opt_str("helpersVersion") ?? .None) == .Some(HELPERS_VERSION)
+        assert (cur.opt_u64("defaultPollTimeoutMs") ?? .None) == .Some(DEFAULT_POLL_TIMEOUT_MS)
+
+        assert sb.core.str_vec(cur, "packagedScripts") == PACKAGED_SCRIPTS.to_vec()
+        assert sb.core.str_vec(cur, "allowedEvents") == ALLOWED_EVENTS.to_vec()
+        assert sb.core.str_vec(cur, "rpcMethods") == RPC_METHODS.to_vec()
+    }
+}

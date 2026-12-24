@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Safari Browse — Settings</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="options">
+  <main class="stack">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon-48.png" width="24" height="24" alt="">
+        <span class="brand-name">safari-browse</span>
+        <span class="brand-page">Settings</span>
+      </div>
+      <span id="version" class="version"></span>
+    </header>
+
+    <section class="card">
+      <div class="status-card">
+        <div>
+          <span id="dot" class="dot" aria-hidden="true"></span>
+          <h2 id="status-label" class="status-title">Checking relay…</h2>
+          <p id="status-sub" class="status-sub"></p>
+        </div>
+        <button id="reconnect-btn" class="btn neutral" type="button">Reconnect</button>
+      </div>
+      <div id="status-error" class="banner error" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="section-heading">
+        <h2>Safari Profile Identity</h2>
+      </div>
+      <p class="help-text">
+        Safari shares <code>browser.storage.local</code> across profiles. Bind this window/profile to a unique name so agents can target it with <code>--browser &lt;profile&gt;</code>.
+      </p>
+      <div class="field-row">
+        <label for="profile-select">Active profile</label>
+        <select id="profile-select"></select>
+      </div>
+      <form id="profile-rename-form" class="inline-form">
+        <input id="profile-name-input" type="text" placeholder="Work" autocomplete="off" spellcheck="false">
+        <button id="profile-rename-btn" class="btn neutral" type="submit">Rename</button>
+        <button id="profile-new-btn" class="btn primary" type="button">New profile</button>
+      </form>
+      <div id="profile-meta" class="meta-line"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-heading">
+        <h2>Capture &amp; Diagnostics</h2>
+      </div>
+      <label class="toggle-row">
+        <input id="allow-capture-toggle" type="checkbox">
+        <span>Allow active-tab screenshots (<code>captureVisibleTab</code>)</span>
+      </label>
+      <p class="help-text">
+        Off by default. Safari cannot capture background tabs; active-tab screenshots require this extension toggle plus relay opt-in (<code>safari-browse set allowVisibleCapture true</code> or <code>SAFARI_BROWSE_ALLOW_VISIBLE_CAPTURE=1</code>).
+      </p>
+      <div id="diagnostics" class="diagnostics"></div>
+    </section>
+
+    <section id="tabs-section" class="card">
+      <div class="section-heading">
+        <h2>Authorized tabs</h2>
+        <span id="tab-count" class="section-count">0</span>
+      </div>
+      <ul id="tabs" class="tabs"></ul>
+      <div id="tabs-empty" class="tabs-empty">No active agent tabs</div>
+    </section>
+
+    <p class="foot-note">
+      If an agent reports a missing website access error, open <strong>Safari → Settings → Extensions → Safari Browse</strong> and grant access for that domain (or All Websites) for each Safari profile.
+    </p>
+  </main>
+
+  <script src="ui-bundle.js"></script>
+</body>
+</html>

@@ -1,0 +1,402 @@
+namespace sb.core;
+
+test "driver error golden json and roundtrip" {
+    let e1 = DriverError.from_rpc("stale_ref", "element gone")
+    assert e1.code() == "stale"
+    assert e1.message() == "element gone"
+    assert e1.to_json() == r#"{"code":"stale","message":"element gone"}"#
+
+    let e2 = DriverError.Unsupported { feature: "dialog", message: "no CDP" }
+    assert e2.code() == "unsupported"
+    assert e2.to_json() == r#"{"code":"unsupported","feature":"dialog","message":"no CDP"}"#
+
+    let e3 = DriverError.from_rpc("permission_denied", "Safari blocked host")
+    assert e3.code() == "refused"
+
+    let e4 = DriverError.Refused { message: "bad \"quote\"\nline" }
+    assert e4.to_json() == r#"{"code":"refused","message":"bad \"quote\"\nline"}"#
+
+    // Medium #11: disconnected -> Closed, not_found -> Stale
+    assert DriverError.from_rpc("disconnected", "gone").code() == "closed"
+    assert DriverError.from_rpc("DISCONNECTED", "gone").code() == "closed"
+    assert DriverError.from_rpc("not_found", "missing").code() == "stale"
+    assert DriverError.from_rpc("NOT_FOUND", "missing").code() == "stale"
+}
+
+test "tool spec registry covers all browse tools" {
+    let specs = all_tool_specs()
+    assert specs.len() >= 26
+
+    let required: Vec<str> = [
+        "navigate", "snapshot", "click", "fill", "type", "press", "select",
+        "hover", "drag", "scroll", "eval", "wait_for", "upload", "webmcp",
+        "dialog", "emulate",
+        "screenshot", "screenshot_diff", "network", "console", "recording",
+        "tabs", "handoff", "demonstrate", "status", "settings",
+    ]
+    assert find_tool_spec("execute").is_none()
+    for name in required.view_of() {
+        let found = find_tool_spec(name)
+        assert found.is_some()
+        if found is .Some(spec) {
+            assert spec.input_schema.starts_with("{")
+            assert spec.input_schema.ends_with("}")
+        }
+    }
+
+    // Honest unsupported tools
+    assert !(find_tool_spec("dialog").unwrap_or(specs[0].clone()).supported)
+    assert !(find_tool_spec("emulate").unwrap_or(specs[0].clone()).supported)
+    assert !(find_tool_spec("console").unwrap_or(specs[0].clone()).supported)
+    assert !(find_tool_spec("recording").unwrap_or(specs[0].clone()).supported)
+
+    // Unsupported tool error & frame RPC helpers
+    assert is_frame_rpc_tool("click")
+    assert is_frame_rpc_tool("wait_for")
+    assert !is_frame_rpc_tool("snapshot")
+    assert !is_frame_rpc_tool("dialog")
+    assert unsupported_tool_error("dialog").code() == "unsupported"
+    assert unsupported_tool_error("emulate").code() == "unsupported"
+    assert unsupported_tool_error("console").code() == "unsupported"
+    assert unsupported_tool_error("recording").code() == "unsupported"
+
+    // Tab accepts string or integer across schemas; strict MCP params present
+    for s in specs.view_of() {
+        if s.name != "screenshot_diff" && s.name != "status" && s.name != "settings" {
+            assert s.input_schema.contains("\"tab\":{\"type\":[\"string\",\"integer\"]") || s.input_schema.contains("\"tab\":{\"type\":[\"integer\",\"string\"]")
+        }
+    }
+    let schema_checks: Vec<(str, str, bool)> = [
+        ("navigate", r#""readOnly""#, true),
+        ("navigate", r#""allowedOrigins""#, true),
+        ("navigate", r#""group""#, true),
+        ("navigate", r#""keepVisible""#, true),
+        ("navigate", r#""keepOpen""#, true),
+        ("navigate", r#""id""#, true),
+        ("fill", r#""checked""#, true),
+        ("fill", r#""fields""#, true),
+        ("eval", r#""expression""#, true),
+        ("eval", r#""code""#, false),
+        ("eval", r#""ref""#, true),
+        ("eval", r#""selector""#, true),
+        ("eval", r#""arg""#, true),
+        ("eval", "(null, arg)", true),
+        ("scroll", r#""selector""#, true),
+        ("upload", r#""oneOf""#, true),
+        ("upload", r#""chunkBytes""#, false),
+        ("webmcp", r#""input""#, true),
+        ("webmcp", r#""arguments""#, false),
+        ("drag", r#""from":{"oneOf""#, true),
+        ("drag", r#""to":{"oneOf""#, true),
+        ("wait_for", r#""urlRegex""#, true),
+        ("wait_for", r#""load""#, true),
+        ("wait_for", r#""timeoutMs""#, true),
+        ("wait_for", r#""timeout""#, false),
+        ("handoff", r#""timeoutMs""#, true),
+        ("handoff", r#""timeoutSeconds""#, false),
+        ("demonstrate", r#""timeoutMs""#, true),
+        ("demonstrate", r#""timeoutSeconds""#, false),
+        ("settings", "allowIsolatedEvalFallback", false),
+        ("screenshot", r#""allowVisibleCapture""#, false),
+        ("screenshot", "label metadata", true),
+        ("screenshot", "(label, role, text, selector, rect)", true),
+        ("screenshot", "labels.js", false),
+    ]
+    for (tool, needle, present) in schema_checks.view_of() {
+        let s = find_tool_spec(tool).unwrap_or(specs[0].clone()).input_schema
+        assert s.contains(needle) == present
+    }
+
+    // High #5: browser property on all tab/profile-targeted tools, frame property on frame-targeted tools
+    let browser_tools: Vec<str> = [
+        "navigate", "snapshot", "click", "fill", "type", "press", "select",
+        "hover", "drag", "scroll", "eval", "wait_for", "upload", "webmcp",
+        "screenshot", "network", "handoff", "demonstrate",
+    ]
+    for tool in browser_tools.view_of() {
+        let s = find_tool_spec(tool).unwrap_or(specs[0].clone()).input_schema
+        assert s.contains(r#""browser":{"type":"string","description":"Safari profile name, slug, or ID"}"#)
+    }
+    let frame_tools: Vec<str> = [
+        "snapshot", "click", "fill", "type", "press", "select",
+        "hover", "drag", "scroll", "eval", "wait_for", "upload", "webmcp",
+    ]
+    for tool in frame_tools.view_of() {
+        let s = find_tool_spec(tool).unwrap_or(specs[0].clone()).input_schema
+        assert s.contains(r#""frame":{"type":"integer","minimum":0}"#)
+    }
+
+    let up_spec = find_tool_spec("upload").unwrap_or(specs[0].clone())
+    assert up_spec.description.contains("DataTransfer")
+    assert !up_spec.description.contains("chunked")
+
+    let settings_spec = find_tool_spec("settings").unwrap_or(specs[0].clone())
+    assert settings_spec.read_only
+    assert settings_spec.input_schema == r#"{"type":"object","properties":{},"additionalProperties":false}"#
+}
+
+test "header cookie url and bearer redaction" {
+    assert is_sensitive_header("Authorization")
+    assert is_sensitive_header("set-cookie")
+    assert is_sensitive_header("X-API-Key")
+    assert is_sensitive_header("X-Custom-Token")
+    assert !is_sensitive_header("Content-Type")
+    assert !is_sensitive_header("User-Agent")
+
+    assert redact_header_value("Authorization", "Bearer supersecret") == REDACTED
+    assert redact_header_value("Cookie", "sid=abc123") == REDACTED
+    assert redact_header_value("Content-Type", "application/json") == "application/json"
+
+    // Location & Referer scrub OAuth query/fragment tokens
+    let rloc = redact_header_value("Location", "https://app.example.com/cb?code=oauthsecret&state=ok#access_token=tok999")
+    assert !rloc.contains("oauthsecret")
+    assert !rloc.contains("tok999")
+    assert rloc.contains("state=ok")
+    let rref = redact_header_value("referer", "https://idp.example.com/auth?token=refsecret&next=home")
+    assert !rref.contains("refsecret")
+    assert rref.contains("next=home")
+
+    let rurl = redact_url_secrets("https://alice:hunter2@api.example.com/v1?page=2&token=xyz&api_key=k123#frag")
+    assert !rurl.contains("hunter2")
+    assert !rurl.contains("xyz")
+    assert !rurl.contains("k123")
+    assert rurl.contains("page=2")
+    assert rurl.contains("#frag")
+
+    // '@' in query string must not mangle authority
+    let rmail = redact_url_secrets("https://example.com?email=a@b.com&token=t1#access_token=f1&ok=1")
+    assert rmail.contains("https://example.com?email=a@b.com")
+    assert !rmail.contains("=t1")
+    assert !rmail.contains("=f1")
+    assert rmail.contains("ok=1")
+
+    // Fragment-only URL (no '?') still redacts sensitive fragment tokens
+    let rfrag = redact_url_secrets("https://example.com#token=fragsecret&keep=yes")
+    assert !rfrag.contains("fragsecret")
+    assert rfrag.contains("keep=yes")
+
+    // SPA hash-route query inside fragment
+    let rspa = redact_url_secrets("https://example.com/#/oauth?code=secretcode&state=ok")
+    assert !rspa.contains("secretcode")
+    assert rspa.contains("state=ok")
+
+    // Percent-encoded query key, sessionid, signature, and credential redaction
+    let rpct = redact_url_secrets("https://example.com/cb?%74oken=pctsecret&sessionid=s999&X-Goog-Signature=gsig123&aws_credential=cred456&ok=1")
+    assert !rpct.contains("pctsecret")
+    assert !rpct.contains("s999")
+    assert !rpct.contains("gsig123")
+    assert !rpct.contains("cred456")
+    assert rpct.contains("ok=1")
+
+    // Multiple Bearer and Basic occurrences (including double-space and tab separators) are all redacted
+    let rtext = redact_text_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9; Basic dXNlcjpwYXNz and bearer secondtok")
+    assert !rtext.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !rtext.contains("dXNlcjpwYXNz")
+    assert !rtext.contains("secondtok")
+    assert rtext.contains("Bearer [REDACTED]")
+    assert rtext.contains("Basic [REDACTED]")
+    assert rtext.contains("bearer [REDACTED]")
+
+    let rws = redact_text_secrets("Bearer  secret123, Bearer\ttabsecret, Basic\tdXNlcjpwYXNz")
+    assert !rws.contains("secret123")
+    assert !rws.contains("tabsecret")
+    assert !rws.contains("dXNlcjpwYXNz")
+    assert rws.contains("Bearer  [REDACTED]")
+    assert rws.contains("Bearer\t[REDACTED]")
+    assert rws.contains("Basic\t[REDACTED]")
+}
+
+test "url allowlist policy and restricted schemes" {
+    let empty: Vec<str> = []
+    assert is_allowed_url("https://example.com/path", empty)
+    assert is_allowed_url("http://127.0.0.1:8080/", empty)
+    assert is_allowed_url("about:blank", empty)
+    assert !is_allowed_url("javascript:alert(1)", empty)
+    assert !is_allowed_url("file:///etc/passwd", empty)
+    assert !is_allowed_url("data:text/html,<script>", empty)
+    assert !is_allowed_url("safari-web-extension://abc/page.html", empty)
+
+    let allow: Vec<str> = ["https://example.com", "https://*.acme.test"]
+    assert is_allowed_url("https://example.com/login", allow)
+    assert is_allowed_url("https://app.acme.test/home", allow)
+    assert is_allowed_url("https://acme.test/", allow)
+    assert !is_allowed_url("http://example.com/", allow)
+    assert !is_allowed_url("https://evil.example.net/", allow)
+
+    let blocked_code = try { check_url_allowed("https://evil.example.net", allow)?; "none" } catch {
+        e => e.code(),
+    }
+    assert blocked_code == "refused"
+
+    assert url_origin("https://USER:PASS@Example.COM:8443/a/b?c=1") == .Some("https://example.com:8443")
+    assert url_host("https://Example.COM:8443/a/b") == .Some("example.com")
+
+    // Backslash, last-@ userinfo, and ASCII control-character bypasses must be rejected
+    assert !is_allowed_url("https://evil.com\\@allowed.example.com/", allow)
+    assert !is_allowed_url("https://a@allowed.example.com:443@evil.com/", allow)
+    assert !is_allowed_url("https://example.com/path\nnewline", allow)
+    assert !is_allowed_url("https://example.com/\tbad", empty)
+    assert !is_allowed_url("https://example.com\\path", empty)
+    let bad_allow: Vec<str> = ["https://user@example.com", "https://bad\\origin.com"]
+    assert !is_allowed_url("https://example.com/", bad_allow)
+    assert url_host("https://a@allowed.example.com:443@evil.com/") == .Some("evil.com")
+    assert url_host("https://evil.com\\@allowed.example.com/") == .Some("evil.com")
+
+    // Authority-less URLs must be rejected even with empty or wildcard allowlists
+    assert !is_allowed_url("https:foo", empty)
+    let star_allow: Vec<str> = ["*"]
+    assert !is_allowed_url("https:foo", star_allow)
+
+    // Wildcard origins normalize default ports (80/443) and enforce port equality
+    let allow_default_https: Vec<str> = ["https://*.example.com"]
+    assert is_allowed_url("https://sub.example.com/", allow_default_https)
+    assert is_allowed_url("https://sub.example.com:443/", allow_default_https)
+    assert !is_allowed_url("https://sub.example.com:8443/", allow_default_https)
+
+    // Wildcard origins with explicit ports must match both host and port
+    let allow_port: Vec<str> = ["https://*.example.com:8443"]
+    assert is_allowed_url("https://app.example.com:8443/ok", allow_port)
+    assert is_allowed_url("https://example.com:8443/ok", allow_port)
+    assert !is_allowed_url("https://app.example.com:9443/bad", allow_port)
+    assert !is_allowed_url("https://app.example.com/bad", allow_port)
+    assert !is_allowed_url("http://app.example.com:8443/bad", allow_port)
+    assert !is_allowed_url("https://evil-example.com:8443/bad", allow_port)
+
+    // Schemeless domain patterns match any port unless an explicit port is given
+    let allow_dom_any: Vec<str> = ["*.example.com"]
+    assert is_allowed_url("https://sub.example.com:8443/", allow_dom_any)
+    assert is_allowed_url("http://sub.example.com:8080/", allow_dom_any)
+
+    let allow_dom_port: Vec<str> = ["*.example.com:8443"]
+    assert is_allowed_url("https://sub.example.com:8443/", allow_dom_port)
+    assert !is_allowed_url("https://sub.example.com:8080/", allow_dom_port)
+
+    // Critical #1: about:blank is ONLY allowed when allowedOrigins is empty
+    assert is_allowed_url("about:blank", empty)
+    assert !is_allowed_url("about:blank", allow)
+    assert !is_allowed_url("about:blank", star_allow)
+
+    // Medium #13: default port normalization in url_origin & exact matches, plus schemeless host:port
+    assert url_origin("https://Example.COM:443/path") == .Some("https://example.com")
+    assert url_origin("http://Example.COM:80/path") == .Some("http://example.com")
+    assert url_origin("http://Example.COM:443/path") == .Some("http://example.com:443")
+    assert url_origin("https://Example.COM:80/path") == .Some("https://example.com:80")
+    assert is_allowed_url("https://example.com:443/x", ["https://example.com"])
+    assert is_allowed_url("https://example.com/x", ["https://example.com:443"])
+    assert is_allowed_url("http://example.com:80/x", ["http://example.com"])
+    assert is_allowed_url("http://example.com/x", ["http://example.com:80"])
+    assert !is_allowed_url("https://example.com:80/x", ["https://example.com"])
+    assert !is_allowed_url("https://example.com/x", ["https://example.com/subpath"])
+
+    let allow_host_port: Vec<str> = ["example.com:8443"]
+    assert is_allowed_url("https://example.com:8443/ok", allow_host_port)
+    assert is_allowed_url("http://example.com:8443/ok", allow_host_port)
+    assert !is_allowed_url("https://example.com/bad", allow_host_port)
+    assert !is_allowed_url("https://example.com:9443/bad", allow_host_port)
+    assert !is_allowed_url("https://sub.example.com:8443/bad", allow_host_port)
+
+    let allow_host_443: Vec<str> = ["example.com:443"]
+    assert is_allowed_url("https://example.com/ok", allow_host_443)
+    assert is_allowed_url("https://example.com:443/ok", allow_host_443)
+    assert !is_allowed_url("http://example.com/bad", allow_host_443)
+
+    let allow_plain_host: Vec<str> = ["example.com"]
+    assert is_allowed_url("https://example.com:8443/ok", allow_plain_host)
+    assert is_allowed_url("http://example.com/ok", allow_plain_host)
+}
+
+test "profile matching and socket path validation" {
+    let p = ProfileInfo {
+        profile_id: "prof-1",
+        profile_name: "My Work Profile",
+        browser: "Safari",
+        browser_version: "18.3",
+        capabilities: ["evalMain", "webRequest"],
+        helpers_version: "safari-webext-v1",
+        connected: true,
+        last_seen_ms: 1000,
+    }
+    assert slugify_profile("My Work Profile") == "my-work-profile"
+    assert profile_matches(p, "prof-1")
+    assert profile_matches(p, "my work profile")
+    assert profile_matches(p, "my-work-profile")
+    assert profile_matches(p, "default")
+    assert !profile_matches(p, "personal")
+
+    assert default_socket_path_from(.Some("/tmp/custom.sock"), .Some("/Users/a")) == "/tmp/custom.sock"
+    assert default_socket_path_from(.None, .Some("/Users/a")) == "/Users/a/.local/state/safari-browse/relay.sock"
+    let fallback_sock = default_socket_path_from(.None, .None)
+    assert fallback_sock != "/tmp/safari-browse-relay.sock"
+    assert fallback_sock.starts_with("/tmp/safari-browse-")
+    assert fallback_sock.ends_with("/relay.sock")
+
+    let ok_path = try { validate_socket_path("/tmp/sb.sock")?; true } catch {
+        e => {
+            dbg(e.message())
+            false
+        },
+    }
+    assert ok_path
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("/tmp/")
+    let i: u64 = 0
+    while i < 120 {
+        b.push_byte(97)
+        i = i + 1
+    }
+    b.push_str(".sock")
+    let long_path = b.to_str() ?? ""
+    let bad_code = try { validate_socket_path(long_path)?; "none" } catch {
+        e => e.code(),
+    }
+    assert bad_code == "protocol"
+}
+
+test "json helpers, builders, and screenshot diff in core" {
+    let raw = r#"{"name":"alice","flag":true,"neg":-7,"pos":42,"ratio":0.5,"tags":["a","b"],"nested":{"k":1}}"#
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    assert str_or(c, "name", "") == "alice"
+    assert str_or(c, "missing", "fb") == "fb"
+    assert bool_or(c, "flag", false)
+    assert opt_i64(c, "neg") == .Some(-7)
+    assert u64_or(c, "pos", 0) == 42
+    assert f64_or(c, "ratio", 0.0) == 0.5
+    let tags = str_vec(c, "tags")
+    assert tags.len() == 2 && tags[0] == "a" && tags[1] == "b"
+    assert raw_field(c, "nested", "{}") == r#"{"k":1}"#
+    assert json_quote("a\"b\nc") == "\"a\\\"b\\nc\""
+
+    let obj = std.bytes.Bytes.new()
+    obj.push_byte(123)
+    push_kv_raw(mut obj, true, "name", json_quote("alice"))
+    push_kv_raw(mut obj, false, "ok", "true")
+    push_kv_raw(mut obj, false, "empty", "")
+    obj.push_byte(125)
+    let built = obj.to_str() ?? ""
+    assert built == r#"{"name":"alice","ok":true,"empty":null}"#
+
+    let s1 = json_set_object_key(r#"{"a":1}"#, "b", "2")
+    assert s1 == r#"{"a":1,"b":2}"#
+    assert json_set_object_key(r#"{"a":1,"b":2}"#, "a", "9") == r#"{"a":9,"b":2}"#
+    assert json_set_object_key("{}", "a", "1") == r#"{"a":1}"#
+
+    let rewritten = rewrite_object(std.json.Cursor.new(std.bytes.of_str(r#"{"a":1,"b":2}"#)), { k, v =>
+        if k == "a" { "99" } else { raw_str(v, "null") }
+    })
+    assert rewritten == r#"{"a":99,"b":2}"#
+
+    let same = diff_screenshots_base64("YWJjZA==", "YWJjZA==", 0.0)?
+    assert same.identical && same.changed_bytes == 0 && !same.exceeds_threshold
+    let diff = diff_screenshots_base64("YWJjZA==", "YWJjZQ==", 0.1)?
+    assert !diff.identical && diff.changed_bytes == 1 && diff.exceeds_threshold
+    let shorter = diff_screenshots_base64("YWJjZGVm", "YWJj", 0.0)?
+    assert !shorter.identical && shorter.before_bytes == 6 && shorter.after_bytes == 3 && shorter.length_delta == -3
+    let bad_code = try {
+        let _ = diff_screenshots_base64("!!!bad!!!", "YWJj", 0.0)?
+        "none"
+    } catch {
+        e => e.code(),
+    }
+    assert bad_code == "protocol"
+}

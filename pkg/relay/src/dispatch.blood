@@ -1,0 +1,687 @@
+namespace sb.relay;
+
+/// Maximum encoded base64 size for a single uploaded file (matches `MAX_UPLOAD_RAW_BYTES`).
+pub const MAX_UPLOAD_FILE_B64_BYTES: u64 = (MAX_UPLOAD_RAW_BYTES / 3 + 2) * 4;
+/// Maximum aggregate encoded base64 size across all files in one `upload` call (8 MiB).
+pub const MAX_UPLOAD_TOTAL_B64_BYTES: u64 = 8388608;
+/// Maximum allowed `wait_for` timeout (5 min) before adding RPC slack.
+pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 300000;
+
+enum ToolRefusal {
+    Message { text: str },
+}
+
+@derive(Copy)
+enum AccessMode {
+    Read,
+    Write,
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+struct DiffMetricsJson {
+    identical: bool,
+    before_bytes: u64,
+    after_bytes: u64,
+    changed_bytes: u64,
+    length_delta: i64,
+    diff_ratio: f64,
+    exceeds_threshold: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UploadFileJson {
+    name: str,
+    mime_type: str,
+    base64: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UploadActionArgs {
+    tab: i64,
+    files: Vec<UploadFileJson>,
+    @std.Json(rename: "ref", omit_empty: true)
+    target_ref: Option<str>,
+    @std.Json(omit_empty: true)
+    selector: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TabsScreenshotParams {
+    tab_id: i64,
+    allow_visible_capture: bool,
+    focus_tab: bool,
+    format: str,
+    @std.Json(omit_empty: true)
+    quality: Option<i64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct FrameEvalParams {
+    tab_id: i64,
+    @std.Json(omit_empty: true)
+    frame_id: Option<i64>,
+    @std.Json(omit_empty: true)
+    expected_doc_token: str,
+    expression: str,
+    world: str,
+    await_promise: bool,
+    @std.Json(rename: "ref", omit_empty: true)
+    target_ref: Option<str>,
+    @std.Json(omit_empty: true)
+    selector: Option<str>,
+    @std.Json(raw: true, omit_empty: true)
+    arg: str,
+}
+
+@derive(std.Json)
+struct WebMcpCallArg {
+    name: str,
+    @std.Json(raw: true)
+    input: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TabsNavigateParams {
+    tab_id: i64,
+    url: str,
+    @std.Json(omit_empty: true)
+    wait_until: Option<str>,
+    @std.Json(omit_empty: true)
+    timeout_ms: Option<u64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TabsReloadParams {
+    tab_id: i64,
+    bypass_cache: bool,
+    @std.Json(omit_empty: true)
+    wait_until: Option<str>,
+    @std.Json(omit_empty: true)
+    timeout_ms: Option<u64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TabsHistoryParams {
+    tab_id: i64,
+    direction: str,
+    delta: i64,
+    @std.Json(omit_empty: true)
+    wait_until: Option<str>,
+    @std.Json(omit_empty: true)
+    timeout_ms: Option<u64>,
+}
+
+fn refuse(msg: str) -> ToolRefusal {
+    ToolRefusal.Message { text: msg.clone() }
+}
+
+fn settings_args_attempt_mutation(args_json: str) -> bool {
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return false }
+    if !trimmed.starts_with("{") { return true }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    while (try { c.next_field()? } catch { std.json.Bad { .. } => return true }) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "browser" { continue }
+        if k == "action" && std.text.eq_ignore_ascii_case(f.value.as_str() ?? "", "get") { continue }
+        return true
+    }
+    false
+}
+
+fn require_tab_access(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    tool: str,
+    mode: AccessMode,
+    frame_cur: Option<std.json.Cursor>,
+) -> (i64, str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError, ToolRefusal } {
+    let tid = match tab_opt {
+        .Some(id) => id,
+        .None => fail refuse("${tool} requires tab"),
+    }
+    let guard = match mode {
+        .Write => check_tab_writable(rs.state.registry, pid, tid),
+        .Read => require_owned_tab(rs.state.registry, pid, tid),
+    }
+    if guard is .Err(msg) {
+        fail refuse(msg)
+    }
+    let frame_scoped = frame_cur.is_some()
+    if frame_cur is .Some(fc) {
+        if validate_frame_arg(fc) is .Err(msg) {
+            fail refuse(msg)
+        }
+    }
+    let doc_token = check_tab_live_origin(mut rs, pid, tid, frame_scoped, frame_cur)?
+    (tid, doc_token)
+}
+
+fn resolve_upload_entry(
+    el: std.json.Cursor,
+    file_dir: str,
+    file_roots: [str],
+) -> UploadFileJson needs { std.sys.Fs } fails { ToolRefusal } {
+    if (try el.as_str()) is .Ok(path_str) {
+        let f = match read_sandboxed_upload(path_str, file_dir, file_roots) {
+            .Ok(f) => f,
+            .Err(msg) => fail refuse(msg),
+        }
+        return UploadFileJson { name: f.name, mime_type: f.mime_type, base64: f.base64 }
+    }
+    let b64 = sb.core.str_or(el, "base64", "")
+    let exp_name = sb.core.str_or(el, "name", "")
+    let exp_mime = sb.core.str_or(el, "mimeType", "")
+    if !b64.is_empty() {
+        if b64.len() > MAX_UPLOAD_FILE_B64_BYTES {
+            fail refuse("upload: inline base64 file exceeds ${std.text.show(MAX_UPLOAD_RAW_BYTES)} byte limit")
+        }
+        return UploadFileJson {
+            name: if !exp_name.is_empty() { exp_name } else { "upload.bin" },
+            mime_type: if !exp_mime.is_empty() { exp_mime } else { "application/octet-stream" },
+            base64: b64,
+        }
+    }
+    let p_str = sb.core.str_or(el, "path", "")
+    if p_str.is_empty() {
+        fail refuse("upload file entry requires 'base64' or 'path'")
+    }
+    let f = match read_sandboxed_upload(p_str, file_dir, file_roots) {
+        .Ok(f) => f,
+        .Err(msg) => fail refuse(msg),
+    }
+    UploadFileJson {
+        name: if !exp_name.is_empty() { exp_name } else { f.name },
+        mime_type: if !exp_mime.is_empty() { exp_mime } else { f.mime_type },
+        base64: f.base64,
+    }
+}
+
+fn dispatch_upload(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    c: std.json.Cursor,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { sb.core.DriverError, ToolRefusal } {
+    let (tid, doc_token) = require_tab_access(mut rs, pid, tab_opt, "upload", .Write, .Some(c))?
+    let entries: Vec<UploadFileJson> = []
+    let total_b64: u64 = 0
+    if (c.opt_field("files") ?? .None) is .Some(files_v) {
+        if (try files_v.as_str()) is .Ok(single_path) {
+            let f = match read_sandboxed_upload(single_path, rs.state.settings.file_dir, rs.state.settings.file_roots.view_of()) {
+                .Ok(f) => f,
+                .Err(msg) => fail refuse(msg),
+            }
+            if f.base64.len() > MAX_UPLOAD_TOTAL_B64_BYTES {
+                fail refuse("upload: total base64 payload exceeds ${std.text.show(MAX_UPLOAD_TOTAL_B64_BYTES)} byte limit")
+            }
+            total_b64 = f.base64.len()
+            entries.push(UploadFileJson { name: f.name, mime_type: f.mime_type, base64: f.base64 })
+        } else {
+            let arr = files_v
+            while (arr.next_elem() ?? .None) is .Some(el) {
+                let entry = resolve_upload_entry(el, rs.state.settings.file_dir, rs.state.settings.file_roots.view_of())?
+                if entry.base64.len() > MAX_UPLOAD_TOTAL_B64_BYTES - total_b64 {
+                    fail refuse("upload: total base64 payload exceeds ${std.text.show(MAX_UPLOAD_TOTAL_B64_BYTES)} byte limit")
+                }
+                total_b64 = total_b64 + entry.base64.len()
+                entries.push(entry)
+            }
+        }
+    }
+    if entries.is_empty() {
+        fail refuse("upload requires at least one file")
+    }
+    let args = std.json.encode(UploadActionArgs {
+        tab: tid,
+        files: entries,
+        target_ref: sb.core.opt_str(c, "ref"),
+        selector: sb.core.opt_str(c, "selector"),
+    })
+    let params = build_frame_rpc_params("upload", tid, .Some(c), args, doc_token)
+    let raw = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, params, 20000)?
+    ok_res(raw, raw, .Some(tid))
+}
+
+fn dispatch_screenshot(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    c: std.json.Cursor,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError, ToolRefusal } {
+    let (tid, _) = require_tab_access(mut rs, pid, tab_opt, "screenshot", .Read, .None)?
+    if !rs.state.settings.allow_visible_capture {
+        fail refuse("screenshot refused: allowVisibleCapture is false (run `safari-browse set allowVisibleCapture true` or set SAFARI_BROWSE_ALLOW_VISIBLE_CAPTURE=1)")
+    }
+    let focus = sb.core.bool_or(c, "focusTab", false)
+    let format = sb.core.str_or(c, "format", "png")
+    let want_labels = sb.core.bool_or(c, "labels", false)
+    let max_labels = sb.core.u64_or(c, "maxLabels", 50)
+    let labels_json = if want_labels {
+        let lparams = build_overlay_packaged_params(tid, sb.transport.PKG_SCRIPT_LABELS, "[${std.text.show(max_labels)}]", false)
+        match live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, lparams, 15000) {
+            .Ok(lraw) => unwrap_labels_json(extract_result_value_raw(lraw)),
+            .Err(_) => "null",
+        }
+    } else {
+        ""
+    }
+    let quality: Option<i64> = match sb.core.opt_i64(c, "quality") {
+        .Some(q_raw) => .Some(std.num.clamp(q_raw, 1i64, 100i64)),
+        .None => .None,
+    }
+    let shot_params = std.json.encode(TabsScreenshotParams {
+        tab_id: tid,
+        allow_visible_capture: true,
+        focus_tab: focus,
+        format,
+        quality,
+    })
+    let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_SCREENSHOT, shot_params, 20000)?
+    let shot_c = std.json.Cursor.new(std.bytes.of_str(raw))
+    if sb.core.opt_str(shot_c, "url") is .Some(post_url) {
+        if !post_url.trim().is_empty() {
+            touch_tab(mut rs.state.registry, pid, tid, post_url, "", std.sys.Clock.now(), 0)
+            let post_allowed = match get_tab_record(rs.state.registry, pid, tid) {
+                .Some(rec) => sb.core.is_allowed_url(post_url, rec.allowed_origins.view_of()),
+                .None => false,
+            }
+            if !post_allowed {
+                fail sb.core.DriverError.Refused {
+                    message: "screenshot discarded: post-capture URL '${post_url}' is outside allowedOrigins or restricted",
+                }
+            }
+        }
+    }
+    let final_raw = if want_labels && !labels_json.is_empty() && labels_json != "null" {
+        sb.core.json_set_object_key(raw, "labels", labels_json)
+    } else {
+        raw
+    }
+    ok_res(final_raw, final_raw, .Some(tid))
+}
+
+fn dispatch_eval_like(
+    mut rs: Server,
+    pid: str,
+    tid: i64,
+    c: std.json.Cursor,
+    expr: str,
+    doc_token: str,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError } {
+    let arg_raw = sb.core.raw_field(c, "arg", "")
+    let eval_params = std.json.encode(FrameEvalParams {
+        tab_id: tid,
+        frame_id: sb.core.opt_i64(c, "frame"),
+        expected_doc_token: doc_token.clone(),
+        expression: expr.clone(),
+        world: "main",
+        await_promise: sb.core.bool_or(c, "awaitPromise", true),
+        target_ref: sb.core.opt_str(c, "ref"),
+        selector: sb.core.opt_str(c, "selector"),
+        arg: arg_raw,
+    })
+    let raw = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_EVAL_MAIN, eval_params, 20000)?
+    ok_res(extract_result_value_raw(raw), raw, .Some(tid))
+}
+
+fn dispatch_webmcp(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    c: std.json.Cursor,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError, ToolRefusal } {
+    let action = sb.core.str_or(c, "action", "")
+    let mode: AccessMode = match action {
+        "list" => .Read,
+        "call" => .Write,
+        _ => fail sb.core.DriverError.Refused {
+            message: "webmcp action must be 'list' or 'call' (got '${action}')",
+        },
+    }
+    let (tid, doc_token) = require_tab_access(mut rs, pid, tab_opt, "webmcp", mode, .Some(c))?
+    let eval_params = if action == "call" {
+        let tname = sb.core.str_or(c, "name", "").trim()
+        if tname.is_empty() {
+            fail sb.core.DriverError.Refused {
+                message: "webmcp action 'call' requires non-empty 'name'",
+            }
+        }
+        let input_raw = sb.core.raw_field(c, "input", "{}").trim()
+        if !input_raw.starts_with("{") {
+            fail sb.core.DriverError.Refused {
+                message: "webmcp 'input' must be a JSON object",
+            }
+        }
+        let arg_json = std.json.encode(WebMcpCallArg {
+            name: tname,
+            input: input_raw,
+        })
+        std.json.encode(FrameEvalParams {
+            tab_id: tid,
+            frame_id: sb.core.opt_i64(c, "frame"),
+            expected_doc_token: doc_token,
+            expression: "async (_, p) => { const mc = navigator.modelContext; if (!mc || typeof mc.callTool !== 'function') throw new Error('WebMCP navigator.modelContext is unavailable on this page'); return await mc.callTool(p.name, p.input); }",
+            world: "main",
+            await_promise: true,
+            target_ref: .None,
+            selector: .None,
+            arg: arg_json,
+        })
+    } else {
+        std.json.encode(FrameEvalParams {
+            tab_id: tid,
+            frame_id: sb.core.opt_i64(c, "frame"),
+            expected_doc_token: doc_token,
+            expression: "(async () => { const mc = navigator.modelContext; if (!mc || typeof mc.listTools !== 'function') return []; return await mc.listTools(); })()",
+            world: "main",
+            await_promise: true,
+            target_ref: .None,
+            selector: .None,
+            arg: "",
+        })
+    }
+    let raw = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_EVAL_MAIN, eval_params, 20000)?
+    ok_res(extract_result_value_raw(raw), raw, .Some(tid))
+}
+
+fn finish_nav_rpc(
+    mut rs: Server,
+    pid: str,
+    tid: i64,
+    raw: str,
+    fallback_url: str,
+    client_pid: u32,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError } {
+    let rc = std.json.Cursor.new(std.bytes.of_str(raw))
+    let final_url = sb.core.str_or(rc, "url", fallback_url)
+    let final_title = sb.core.str_or(rc, "title", "")
+    if !final_url.is_empty() || !final_title.is_empty() {
+        touch_tab(mut rs.state.registry, pid, tid, final_url, final_title, std.sys.Clock.now(), client_pid)
+    }
+    let _ = check_tab_live_origin(mut rs, pid, tid, false, .None)?
+    ok_res(raw, raw, .Some(tid))
+}
+
+fn dispatch_tabs(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    c: std.json.Cursor,
+    client_pid: u32,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError, ToolRefusal } {
+    let action = sb.core.str_or(c, "action", "list")
+    match action {
+        "list" | "show" => {
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_LIST, "{}", 10000)?
+            let normalized = normalize_tabs_list_json(raw, rs.state.registry, pid)
+            if action == "show" {
+                if tab_opt is .Some(want_tid) {
+                    let nc = std.json.Cursor.new(std.bytes.of_str(normalized))
+                    if (nc.opt_field("tabs") ?? .None) is .Some(tv) {
+                        let tc = tv
+                        while (tc.next_elem() ?? .None) is .Some(el) {
+                            let es = sb.core.raw_str(el, "")
+                            if extract_tab_id_from_json(es) == .Some(want_tid) {
+                                return ok_res(es, es, .Some(want_tid))
+                            }
+                        }
+                    }
+                    fail refuse("tab ${std.text.show(want_tid)} not found")
+                }
+            }
+            ok_res(normalized, normalized, .None)
+        }
+        "new" => {
+            let url = sb.core.str_or(c, "url", "about:blank")
+            let (tid, final_url) = create_tab_for_request(mut rs, pid, url, c, client_pid)?
+            let out_url = if !final_url.is_empty() { final_url } else { url }
+            let out = "{\"tab\":${std.text.show(tid)},\"url\":${sb.core.json_quote(out_url)},\"profileId\":${sb.core.json_quote(pid)}}"
+            ok_res(out, out, .Some(tid))
+        }
+        "close" => {
+            let tid = match tab_opt {
+                .Some(id) => id,
+                .None => fail refuse("tabs close requires tab"),
+            }
+            if check_tab_closable(rs.state.registry, pid, tid) is .Err(msg) { fail refuse(msg) }
+            let _ = live_rpc(mut rs, pid, sb.transport.RPC_TABS_CLOSE, "{\"tabId\":${std.text.show(tid)}}", 10000)?
+            let _ = release_tab(mut rs.state.registry, pid, tid)
+            let j = "{\"closed\":${std.text.show(tid)}}"
+            ok_res(j, j, .Some(tid))
+        }
+        "release" => {
+            let tid = match tab_opt {
+                .Some(id) => id,
+                .None => fail refuse("tabs release requires tab"),
+            }
+            if require_owned_tab(rs.state.registry, pid, tid) is .Err(msg) { fail refuse(msg) }
+            let _ = live_rpc(mut rs, pid, sb.transport.RPC_TABS_RELEASE, "{\"tabId\":${std.text.show(tid)}}", 5000)
+            let _ = release_tab(mut rs.state.registry, pid, tid)
+            let j = "{\"released\":${std.text.show(tid)}}"
+            ok_res(j, j, .Some(tid))
+        }
+        _ => fail refuse("unknown tabs action '${action}'"),
+    }
+}
+
+fn dispatch_navigate(
+    mut rs: Server,
+    pid: str,
+    tab_opt: Option<i64>,
+    c: std.json.Cursor,
+    client_pid: u32,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { sb.core.DriverError, ToolRefusal } {
+    let url = sb.core.str_or(c, "url", "")
+    let action = sb.core.str_or(c, "action", "")
+    if !url.is_empty() && tab_opt.is_none() {
+        let (tid, final_url) = create_tab_for_request(mut rs, pid, url, c, client_pid)?
+        let out_url = if !final_url.is_empty() { final_url } else { url }
+        let out = "{\"tab\":${std.text.show(tid)},\"url\":${sb.core.json_quote(out_url)},\"status\":200,\"profileId\":${sb.core.json_quote(pid)}}"
+        return ok_res(out, out, .Some(tid))
+    }
+    let tid = match tab_opt {
+        .Some(id) => id,
+        .None => fail refuse("navigate requires url or tab"),
+    }
+    if check_tab_writable(rs.state.registry, pid, tid) is .Err(msg) { fail refuse(msg) }
+    let (wait_until, timeout_ms) = nav_options(c)
+    if !url.is_empty() {
+        if !is_url_allowed_for_tab(rs.state.registry, pid, tid, url) {
+            fail refuse("URL '${url}' is outside allowedOrigins for tab ${std.text.show(tid)}")
+        }
+        let nav_params = std.json.encode(TabsNavigateParams {
+            tab_id: tid,
+            url: url.clone(),
+            wait_until,
+            timeout_ms,
+        })
+        let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_NAVIGATE, nav_params, nav_rpc_timeout_ms(c, 30000))?
+        return finish_nav_rpc(mut rs, pid, tid, raw, url, client_pid)?
+    }
+    match action {
+        "reload" => {
+            let _ = check_tab_live_origin(mut rs, pid, tid, false, .None)?
+            let reload_params = std.json.encode(TabsReloadParams {
+                tab_id: tid,
+                bypass_cache: sb.core.bool_or(c, "hard", false),
+                wait_until,
+                timeout_ms,
+            })
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_RELOAD, reload_params, nav_rpc_timeout_ms(c, 30000))?
+            finish_nav_rpc(mut rs, pid, tid, raw, "", client_pid)?
+        }
+        "back" | "forward" => {
+            let _ = check_tab_live_origin(mut rs, pid, tid, false, .None)?
+            let delta: i64 = if action == "back" { -1 } else { 1 }
+            let hist_params = std.json.encode(TabsHistoryParams {
+                tab_id: tid,
+                direction: action.clone(),
+                delta,
+                wait_until,
+                timeout_ms,
+            })
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_HISTORY, hist_params, nav_rpc_timeout_ms(c, 30000))?
+            finish_nav_rpc(mut rs, pid, tid, raw, "", client_pid)?
+        }
+        _ => fail refuse("navigate requires url or action (reload/back/forward)"),
+    }
+}
+
+fn resolve_raw_tab_arg(
+    state: State,
+    tool_name: str,
+    browser_q: str,
+    c: std.json.Cursor,
+) -> Option<str> fails { sb.core.DriverError } {
+    if extract_tab_arg_raw(c) is .Some(t) {
+        return .Some(t)
+    }
+    if tool_name != "navigate" {
+        return .None
+    }
+    let nav_url = sb.core.str_or(c, "url", "")
+    let id_raw = match extract_id_arg_raw(c) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if nav_url.is_empty() || is_i64_str(id_raw) {
+        return .Some(id_raw)
+    }
+    let explicit_b = !browser_q.trim().is_empty() && browser_q.trim() != "default"
+    let scope_pid: Option<str> = if explicit_b {
+        .Some(state.hub.resolve_profile(browser_q)?.profile_id)
+    } else {
+        .None
+    }
+    match resolve_tab_target(state.registry, id_raw, scope_pid) {
+        .Ok(.Found { .. }) | .Err(_) => .Some(id_raw),
+        _ => .None,
+    }
+}
+
+fn dispatch_tool_inner(
+    mut rs: Server,
+    tool_name: str,
+    args_json: str,
+    browser_override: str,
+    client_pid: u32,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { sb.core.DriverError, ToolRefusal } {
+    ingest_hub_events(mut rs.state)
+    let c = std.json.Cursor.new(std.bytes.of_str(args_json))
+    let browser_q = if !browser_override.is_empty() { browser_override.clone() } else { sb.core.str_or(c, "browser", "default") }
+
+    match tool_name {
+        "status" => {
+            let sj = status_json(rs.state)
+            return ok_res(sj, sj, .None)
+        }
+        "settings" => {
+            if settings_args_attempt_mutation(args_json) {
+                fail refuse("settings is read-only for agents; use CLI 'safari-browse set <key> <val>' as the human operator")
+            }
+            let sj = settings_to_json(rs.state.settings)
+            return ok_res(sj, sj, .None)
+        }
+        "screenshot_diff" => {
+            let before_b64 = sb.core.str_or(c, "beforeBase64", "")
+            let after_b64 = sb.core.str_or(c, "afterBase64", "")
+            let threshold = sb.core.f64_or(c, "threshold", 0.0)
+            if before_b64.is_empty() || after_b64.is_empty() {
+                fail refuse("screenshot_diff requires 'beforeBase64' and 'afterBase64'")
+            }
+            let m = sb.core.diff_screenshots_base64(before_b64, after_b64, threshold)?
+            let dj = std.json.encode(DiffMetricsJson {
+                identical: m.identical,
+                before_bytes: m.before_bytes,
+                after_bytes: m.after_bytes,
+                changed_bytes: m.changed_bytes,
+                length_delta: m.length_delta,
+                diff_ratio: m.diff_ratio,
+                exceeds_threshold: m.exceeds_threshold,
+            })
+            return ok_res(dj, dj, .None)
+        }
+        "dialog" | "emulate" | "console" | "recording" => fail sb.core.unsupported_tool_error(tool_name),
+        _ => (),
+    }
+
+    let raw_tab_opt = resolve_raw_tab_arg(rs.state, tool_name, browser_q, c)?
+    let (pid, tab_opt) = resolve_profile_and_tab(rs.state, browser_q, raw_tab_opt)?
+
+    match tool_name {
+        "tabs" => dispatch_tabs(mut rs, pid, tab_opt, c, client_pid)?,
+        "handoff" | "demonstrate" => {
+            let (tid, _) = require_tab_access(mut rs, pid, tab_opt, tool_name, .Write, .Some(c))?
+            run_overlay_flow(mut rs, pid, tid, tool_name, sb.core.str_or(c, "message", "Continue in Safari"), clamp_overlay_timeout_ms(c))
+        }
+        "navigate" => dispatch_navigate(mut rs, pid, tab_opt, c, client_pid)?,
+        "snapshot" => {
+            let (tid, doc_token) = require_tab_access(mut rs, pid, tab_opt, "snapshot", .Read, .Some(c))?
+            let params = build_frame_rpc_params("snapshotCapture", tid, .Some(c), args_json, doc_token)
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, params, 20000)?
+            let snap_text = match extract_result_field_str(raw, "ariaYaml") {
+                .Some(y) => y,
+                .None => sb.core.str_or(std.json.Cursor.new(std.bytes.of_str(raw)), "snapshot", raw),
+            }
+            ok_res(snap_text, raw, .Some(tid))
+        }
+        "eval" => {
+            let (tid, doc_token) = require_tab_access(mut rs, pid, tab_opt, "eval", .Write, .Some(c))?
+            let world = std.text.ascii_lower_str(sb.core.str_or(c, "world", "main"))
+            if world != "main" {
+                fail refuse("Safari only supports main-world eval (isolated world eval is refused)")
+            }
+            dispatch_eval_like(mut rs, pid, tid, c, sb.core.str_or(c, "expression", ""), doc_token)?
+        }
+        "webmcp" => dispatch_webmcp(mut rs, pid, tab_opt, c)?,
+        "screenshot" => dispatch_screenshot(mut rs, pid, tab_opt, c)?,
+        "network" => {
+            let (tid, _) = require_tab_access(mut rs, pid, tab_opt, "network", .Read, .None)?
+            let action = sb.core.str_or(c, "action", "status")
+            let params = "{\"tabId\":${std.text.show(tid)},\"action\":${sb.core.json_quote(action)},\"enabled\":${if action == "start" { "true" } else { "false" }}}"
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_TABS_CAPTURE_NETWORK, params, 15000)?
+            let redacted = redact_and_filter_network_json(raw, c)
+            ok_res(redacted, redacted, .Some(tid))
+        }
+        "upload" => dispatch_upload(mut rs, pid, tab_opt, c)?,
+        _ if sb.core.is_frame_rpc_tool(tool_name) => {
+            let mode: AccessMode = if tool_name == "wait_for" { .Read } else { .Write }
+            let (tid, doc_token) = require_tab_access(mut rs, pid, tab_opt, tool_name, mode, .Some(c))?
+            let rpc_timeout_ms: u64 = if tool_name == "wait_for" {
+                std.num.min(sb.core.u64_or(c, "timeoutMs", 18000), MAX_WAIT_FOR_TIMEOUT_MS) + 2000
+            } else {
+                20000
+            }
+            let params = build_frame_rpc_params(tool_name, tid, .Some(c), args_json, doc_token)
+            let raw = live_rpc(mut rs, pid, sb.transport.RPC_FRAME_RPC, params, rpc_timeout_ms)?
+            ok_res(raw, raw, .Some(tid))
+        }
+        _ => fail refuse("unknown tool '${tool_name}'"),
+    }
+}
+
+/// Dispatches any tool call against live Safari profiles connected over `Server`.
+pub fn dispatch_tool_live(
+    mut rs: Server,
+    tool_name: str,
+    args_json: str,
+    browser_override: str,
+    client_pid: u32,
+) -> DispatchResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    try {
+        dispatch_tool_inner(mut rs, tool_name, args_json, browser_override, client_pid)?
+    } catch {
+        ToolRefusal.Message { text } => err_res(text),
+        e => drv_err_res(e),
+    }
+}

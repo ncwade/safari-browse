@@ -1,0 +1,437 @@
+namespace sb.transport;
+
+/// Recorded extension event with monotonic sequence metadata.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EventRecord {
+    profile_id: str,
+    seq: u64,
+    event: str,
+    params_json: str,
+    received_at_ms: u64,
+}
+
+pub const MAX_REPLIES_PER_PROFILE: u64 = 128
+
+/// Internal per-profile state tracked by `Hub`.
+pub struct ProfileState {
+    info: sb.core.ProfileInfo,
+    last_event_seq: u64,
+    has_event_seq: bool,
+    pending_rpcs: std.VecDeque<RpcRequest>,
+    replies: Map<str, PendingReply>,
+    reply_order: std.VecDeque<str>,
+}
+
+/// Profile handshake metadata supplied by a Safari WebExtension `hello` frame.
+pub struct HelloInfo {
+    profile_id: str,
+    profile_name: str,
+    browser: str,
+    browser_version: str,
+    capabilities: Vec<str>,
+    helpers_version: str,
+}
+
+/// Action returned by `Hub.handle_line`.
+@derive(std.Eq, std.Show)
+pub enum HandleAction {
+    Reply { json: str },
+    WaitPoll { profile_id: str, timeout_ms: u64 },
+}
+
+/// Multi-profile registry, long-poll RPC queue, reply correlator, and monotonic event tracker.
+pub struct Hub {
+    profiles: Map<str, ProfileState>,
+    profile_order: Vec<str>,
+    reconnected_profiles: Vec<str>,
+    events: Vec<EventRecord>,
+    next_req_id: u64,
+    rejected_events: u64,
+}
+
+pub fn Hub.new() -> Hub {
+    Hub {
+        profiles: Map.new<str, ProfileState>(),
+        profile_order: Vec.new<str>(),
+        reconnected_profiles: Vec.new<str>(),
+        events: Vec.new<EventRecord>(),
+        next_req_id: 1,
+        rejected_events: 0,
+    }
+}
+
+priv fn drop_deque_item<T: std.Eq>(mut q: std.VecDeque<T>, pred: T -> bool from { pred }) -> bool {
+    let removed = false
+    let kept = std.VecDeque.new<T>()
+    while q.pop_front() is .Some(item) {
+        if pred(item) {
+            removed = true
+        } else {
+            kept.push_back(move item)
+        }
+    }
+    q = move kept
+    removed
+}
+
+/// Registers or refreshes a Safari WebExtension profile from a `hello` frame.
+/// Returns the JSON `hello_ok` reply line.
+pub fn Hub.register_hello(
+    mut hub: Hub,
+    hello: HelloInfo,
+    now_ms: u64,
+) -> str {
+    let info = sb.core.ProfileInfo {
+        profile_id: hello.profile_id.clone(),
+        profile_name: hello.profile_name.clone(),
+        browser: hello.browser.clone(),
+        browser_version: hello.browser_version.clone(),
+        capabilities: hello.capabilities.clone(),
+        helpers_version: hello.helpers_version.clone(),
+        connected: true,
+        last_seen_ms: now_ms,
+    }
+
+    if hub.profiles.contains(hello.profile_id) {
+        if hub.profiles.remove(hello.profile_id) is .Some(existing) {
+            existing.info = info
+            existing.last_event_seq = 0
+            existing.has_event_seq = false
+            existing.pending_rpcs = std.VecDeque.new<RpcRequest>()
+            existing.replies = Map.new<str, PendingReply>()
+            existing.reply_order = std.VecDeque.new<str>()
+            hub.profiles.insert(hello.profile_id.clone(), move existing)
+        }
+    } else {
+        hub.profile_order.push(hello.profile_id.clone())
+        let state = ProfileState {
+            info,
+            last_event_seq: 0,
+            has_event_seq: false,
+            pending_rpcs: std.VecDeque.new<RpcRequest>(),
+            replies: Map.new<str, PendingReply>(),
+            reply_order: std.VecDeque.new<str>(),
+        }
+        hub.profiles.insert(hello.profile_id.clone(), move state)
+    }
+
+    hub.reconnected_profiles.push(hello.profile_id.clone())
+    encode_hello_ok(hello.profile_id, hello.profile_name)
+}
+
+/// Drains profile IDs that connected or re-handshaked via `hello` since the last drain.
+pub fn Hub.drain_reconnected_profiles(mut hub: Hub) -> Vec<str> {
+    std.mem.take(mut hub.reconnected_profiles)
+}
+
+/// Marks a profile's `last_seen_ms` timestamp.
+pub fn Hub.touch_profile(mut hub: Hub, profile_id: str, now_ms: u64) -> bool {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        st.info.connected = true
+        st.info.last_seen_ms = now_ms
+        hub.profiles.insert(profile_id.clone(), move st)
+        return true
+    }
+    false
+}
+
+/// Lists all known profiles in registration order.
+pub fn Hub.list_profiles(hub: Hub) -> Vec<sb.core.ProfileInfo> {
+    let out: Vec<sb.core.ProfileInfo> = []
+    for pid in hub.profile_order.view_of() {
+        if hub.profiles.get_view(pid) is .Some(st) {
+            out.push(st.info.clone())
+        }
+    }
+    out
+}
+
+/// Counts currently connected profiles.
+pub fn Hub.connected_count(hub: Hub) -> u64 {
+    let count: u64 = 0
+    for pid in hub.profile_order.view_of() {
+        if hub.profiles.get_view(pid) is .Some(st) {
+            if st.info.connected {
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+/// Finds a profile matching `query` by ID, name, slug, or `"default"`/`""`.
+pub fn Hub.find_profile(hub: Hub, query: str) -> Option<sb.core.ProfileInfo> {
+    let q = query.trim()
+    // First pass: exact/name/slug match among connected profiles.
+    for pid in hub.profile_order.view_of() {
+        if hub.profiles.get_view(pid) is .Some(st) {
+            if st.info.connected && sb.core.profile_matches(st.info, q) {
+                return .Some(st.info.clone())
+            }
+        }
+    }
+    // Second pass: allow matching disconnected profile for inspection if explicit query given.
+    if !q.is_empty() && !std.text.eq_ignore_ascii_case(q, "default") {
+        for pid in hub.profile_order.view_of() {
+            if hub.profiles.get_view(pid) is .Some(st) {
+                if sb.core.profile_matches(st.info, q) {
+                    return .Some(st.info.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a profile query (ID, name, slug, or `"default"`/`""`) to connected `ProfileInfo` or fails with `Closed`.
+pub fn Hub.resolve_profile(hub: Hub, query: str) -> sb.core.ProfileInfo fails { sb.core.DriverError } {
+    if hub.find_profile(query) is .Some(info) {
+        if !info.connected {
+            let pid = info.profile_id
+            fail sb.core.DriverError.Closed {
+                message: "Safari profile '$pid' is disconnected",
+            }
+        }
+        return info
+    }
+    if query.trim().is_empty() || std.text.eq_ignore_ascii_case(query.trim(), "default") {
+        fail sb.core.DriverError.Closed {
+            message: "no Safari WebExtension profile is connected",
+        }
+    }
+    fail sb.core.DriverError.Closed {
+        message: "Safari profile not found: $query",
+    }
+}
+
+/// Resolves a profile query to a connected `profile_id` or fails with `Closed`.
+pub fn Hub.resolve_profile_id(hub: Hub, query: str) -> str fails { sb.core.DriverError } {
+    hub.resolve_profile(query)?.profile_id
+}
+
+/// Queues an RPC request for `profile_id` and returns its generated request ID.
+pub fn Hub.enqueue_rpc(
+    mut hub: Hub,
+    profile_id: str,
+    method: str,
+    params_json: str,
+) -> str fails { sb.core.DriverError } {
+    let req_num = hub.next_req_id
+    let req_id = "req-$req_num"
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        if !st.info.connected {
+            hub.profiles.insert(profile_id.clone(), move st)
+            fail sb.core.DriverError.Closed {
+                message: "Safari profile '$profile_id' is disconnected",
+            }
+        }
+        hub.next_req_id = req_num + 1
+        st.pending_rpcs.push_back(RpcRequest {
+            id: req_id.clone(),
+            method: method.clone(),
+            params_json: params_json.clone(),
+        })
+        hub.profiles.insert(profile_id.clone(), move st)
+        return req_id
+    }
+    fail sb.core.DriverError.Closed {
+        message: "unknown Safari profile: $profile_id",
+    }
+}
+
+/// Pops the oldest queued RPC for `profile_id`, preserving FIFO order.
+pub fn Hub.take_next_rpc(mut hub: Hub, profile_id: str) -> Option<RpcRequest> {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        let out = st.pending_rpcs.pop_front()
+        hub.profiles.insert(profile_id.clone(), move st)
+        return out
+    }
+    .None
+}
+
+/// Re-queues an unsent RPC at the front of `profile_id`'s queue (e.g. when a poll fd died mid-write).
+pub fn Hub.requeue_rpc_front(mut hub: Hub, profile_id: str, move rpc: RpcRequest) {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        st.pending_rpcs.push_front(move rpc)
+        hub.profiles.insert(profile_id.clone(), move st)
+    }
+}
+
+/// Removes a timed-out or cancelled RPC from `pending_rpcs` and `replies`.
+/// Returns `true` if the request was found and removed from either structure.
+pub fn Hub.purge_pending_rpc(mut hub: Hub, profile_id: str, req_id: str) -> bool {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        let removed = drop_deque_item(mut st.pending_rpcs, { rpc => rpc.id == req_id })
+        if st.replies.remove(req_id).is_some() {
+            removed = true
+        }
+        let _ = drop_deque_item(mut st.reply_order, { rid => rid == req_id })
+        hub.profiles.insert(profile_id.clone(), move st)
+        return removed
+    }
+    false
+}
+
+/// Returns true if `profile_id` has at least one queued RPC waiting for a poll.
+pub fn Hub.has_pending_rpc(hub: Hub, profile_id: str) -> bool {
+    if hub.profiles.get_view(profile_id) is .Some(st) {
+        return !st.pending_rpcs.is_empty()
+    }
+    false
+}
+
+/// Stores a correlated RPC reply from the WebExtension, capping stored replies to `MAX_REPLIES_PER_PROFILE`.
+pub fn Hub.record_reply(
+    mut hub: Hub,
+    profile_id: str,
+    req_id: str,
+    ok: bool,
+    result_json: str,
+    error_code: str,
+    error_message: str,
+    now_ms: u64,
+) -> bool {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        st.info.connected = true
+        st.info.last_seen_ms = now_ms
+        if !st.replies.contains(req_id) {
+            while st.replies.len() >= MAX_REPLIES_PER_PROFILE {
+                if st.reply_order.pop_front() is .Some(oldest) {
+                    let _ = st.replies.remove(oldest)
+                } else {
+                    break
+                }
+            }
+            st.reply_order.push_back(req_id.clone())
+        }
+        st.replies.insert(req_id.clone(), PendingReply {
+            ok,
+            result_json: result_json.clone(),
+            error_code: error_code.clone(),
+            error_message: error_message.clone(),
+        })
+        hub.profiles.insert(profile_id.clone(), move st)
+        return true
+    }
+    false
+}
+
+/// Removes and returns the reply for `req_id` if it has arrived.
+pub fn Hub.take_reply(mut hub: Hub, profile_id: str, req_id: str) -> Option<PendingReply> {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        let out = st.replies.remove(req_id)
+        if out.is_some() {
+            let _ = drop_deque_item(mut st.reply_order, { rid => rid == req_id })
+        }
+        hub.profiles.insert(profile_id.clone(), move st)
+        return out
+    }
+    .None
+}
+
+/// Records an event if its `seq` is strictly monotonic for `profile_id`.
+/// Returns `true` if accepted, `false` if duplicate/out-of-order or unknown profile.
+pub fn Hub.record_event(
+    mut hub: Hub,
+    profile_id: str,
+    seq: u64,
+    event: str,
+    params_json: str,
+    now_ms: u64,
+) -> bool {
+    if hub.profiles.remove(profile_id) is .Some(st) {
+        st.info.connected = true
+        st.info.last_seen_ms = now_ms
+        if st.has_event_seq && seq <= st.last_event_seq {
+            hub.rejected_events = hub.rejected_events + 1
+            hub.profiles.insert(profile_id.clone(), move st)
+            return false
+        }
+        st.has_event_seq = true
+        st.last_event_seq = seq
+        hub.profiles.insert(profile_id.clone(), move st)
+        hub.events.push(EventRecord {
+            profile_id: profile_id.clone(),
+            seq,
+            event: event.clone(),
+            params_json: params_json.clone(),
+            received_at_ms: now_ms,
+        })
+        return true
+    }
+    hub.rejected_events = hub.rejected_events + 1
+    false
+}
+
+/// Drains all accepted events in arrival order.
+pub fn Hub.drain_events(mut hub: Hub) -> Vec<EventRecord> {
+    std.mem.take(mut hub.events)
+}
+
+/// Returns count of events rejected due to non-monotonic sequence numbers or unknown profile.
+pub fn Hub.rejected_event_count(hub: Hub) -> u64 {
+    hub.rejected_events
+}
+
+/// Marks profiles disconnected when idle longer than `max_idle_ms`. Returns number marked offline.
+pub fn Hub.prune_stale_profiles(mut hub: Hub, now_ms: u64, max_idle_ms: u64) -> u64 {
+    let pruned: u64 = 0
+    for pid in hub.profile_order.view_of() {
+        if hub.profiles.remove(pid) is .Some(st) {
+            if st.info.connected && now_ms > st.info.last_seen_ms && (now_ms - st.info.last_seen_ms) > max_idle_ms {
+                st.info.connected = false
+                pruned = pruned + 1
+            }
+            hub.profiles.insert(pid.clone(), move st)
+        }
+    }
+    pruned
+}
+
+/// Processes one decoded inbound wire message line against `hub`.
+/// Immediate replies return `HandleAction.Reply`; long-polls with empty queues return `HandleAction.WaitPoll`.
+pub fn Hub.handle_line(mut hub: Hub, line: str, now_ms: u64) -> HandleAction {
+    let msg = try { parse_inbound_line(line)? } catch {
+        e => return HandleAction.Reply { json: encode_error_reply(e.code(), e.message()) },
+    }
+    match msg {
+        InboundMsg.Hello { profile_id, profile_name, browser, browser_version, capabilities, helpers_version } => {
+            let reply = hub.register_hello(
+                HelloInfo {
+                    profile_id,
+                    profile_name,
+                    browser,
+                    browser_version,
+                    capabilities,
+                    helpers_version,
+                },
+                now_ms,
+            )
+            HandleAction.Reply { json: reply }
+        },
+        InboundMsg.Poll { profile_id, timeout_ms } => {
+            if !hub.touch_profile(profile_id, now_ms) {
+                return HandleAction.Reply {
+                    json: encode_error_reply("closed", "profile must send hello before poll: $profile_id"),
+                }
+            }
+            if hub.take_next_rpc(profile_id) is .Some(rpc) {
+                HandleAction.Reply { json: encode_rpc(rpc.id, rpc.method, rpc.params_json) }
+            } else {
+                HandleAction.WaitPoll { profile_id, timeout_ms }
+            }
+        },
+        InboundMsg.ReplyOk { profile_id, id, result_json } => {
+            let _ = hub.record_reply(profile_id, id, true, result_json, "", "", now_ms)
+            HandleAction.Reply { json: encode_ack() }
+        },
+        InboundMsg.ReplyErr { profile_id, id, code, message } => {
+            let _ = hub.record_reply(profile_id, id, false, "null", code, message, now_ms)
+            HandleAction.Reply { json: encode_ack() }
+        },
+        InboundMsg.Event { profile_id, seq, event, params_json } => {
+            let _ = hub.record_event(profile_id, seq, event, params_json, now_ms)
+            HandleAction.Reply { json: encode_ack() }
+        },
+    }
+}

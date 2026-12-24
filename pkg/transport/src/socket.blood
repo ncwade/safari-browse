@@ -1,0 +1,380 @@
+namespace sb.transport;
+
+/// Verifies that the peer UID on a connected Unix-domain socket matches `expected_uid`.
+pub fn verify_peer_uid(fd: std.os.Fd, expected_uid: u32) -> bool needs { std.sys.Unix } fails { sb.core.DriverError } {
+    let peer = try { std.sys.Unix.peer(fd)? } catch {
+        std.sys.IoError { .. } => fail sb.core.DriverError.Refused {
+            message: "failed to verify Unix socket peer credentials",
+        },
+    }
+    peer.uid() == expected_uid
+}
+
+fn try_set_nonblocking(fd: std.os.Fd, on: bool) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn remove_path_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads a single newline-delimited UTF-8 JSON frame up to `max_bytes` with a wall-clock read deadline.
+/// Restores blocking mode on `fd` before returning on every exit path.
+/// Returns `.None` on clean EOF before any bytes are read; fails `Timeout` if `timeout_ms` elapses.
+pub fn read_bounded_line_timeout(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { sb.core.DriverError } {
+    let _ = try_set_nonblocking(fd, true)
+    defer { let _ = try_set_nonblocking(fd, false) }
+    let clamped_ms = std.num.min(timeout_ms, MAX_POLL_TIMEOUT_MS)
+    let deadline_ms = (std.sys.Clock.now() / 1000000) + clamped_ms
+    let buf = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.new()
+    while true {
+        if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+            fail sb.core.DriverError.Timeout {
+                message: "Unix socket read timed out after ${clamped_ms}ms",
+            }
+        }
+        tmp.clear()
+        let n = try { std.sys.Net.recv_upto(fd, mut tmp, 4096)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    continue
+                }
+                fail sb.core.DriverError.Protocol { message: "failed reading from Unix socket" }
+            },
+        }
+        if n == 0 {
+            if buf.is_empty() {
+                return .None
+            }
+            break
+        }
+        let view = tmp.view_of()
+        let i: u64 = 0
+        while i < n {
+            let b = view[i]
+            if b == 10 { // '\n'
+                let line = buf.to_str() ?? ""
+                return .Some(line.trim())
+            }
+            if buf.len() >= max_bytes {
+                fail sb.core.DriverError.Protocol {
+                    message: "Unix socket JSON frame exceeded max size of $max_bytes bytes",
+                }
+            }
+            if b != 13 { // strip '\r'
+                buf.push_byte(b)
+            }
+            i = i + 1
+        }
+    }
+    let line = buf.to_str() ?? ""
+    if line.trim().is_empty() {
+        return .None
+    }
+    .Some(line.trim())
+}
+
+/// Writes one JSON frame terminated by `\n` in blocking mode, looping on partial writes.
+pub fn write_line(fd: std.os.Fd, json: str) needs { std.sys.Net } fails { sb.core.DriverError } {
+    let _ = try_set_nonblocking(fd, false)
+    let out = std.bytes.Bytes.with_capacity(json.len() + 1)
+    out.push_str(json)
+    out.push_byte(10)
+    let total = out.len()
+    let sent: u64 = 0
+    while sent < total {
+        let n = try { std.sys.Net.send_from(fd, out, sent)? } catch {
+            std.sys.IoError { .. } => fail sb.core.DriverError.Closed {
+                message: "failed writing to Unix socket peer",
+            },
+        }
+        if n == 0 {
+            fail sb.core.DriverError.Closed {
+                message: "Unix socket peer closed during write",
+            }
+        }
+        sent = sent + n
+    }
+}
+
+/// Pending long-poll waiter held by `UnixServer` until an RPC arrives or deadline expires.
+pub linear struct PollWaiter {
+    fd: std.os.Fd,
+    profile_id: str,
+    deadline_ms: u64,
+}
+
+/// Unix domain socket listener (`0o600` + peer UID verification + clean unlink on shutdown).
+pub linear struct UnixServer {
+    path: str,
+    listener: std.os.Fd,
+    expected_uid: u32,
+    waiters: Vec<PollWaiter>,
+}
+
+/// Reads a single newline-delimited UTF-8 JSON frame up to `max_bytes`.
+/// Returns `.None` on clean EOF before any bytes are read.
+pub fn read_bounded_line(fd: std.os.Fd, max_bytes: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { sb.core.DriverError } {
+    read_bounded_line_timeout(fd, max_bytes, DEFAULT_READ_TIMEOUT_MS)?
+}
+
+/// Writes one JSON frame terminated by `\n`, returning false on peer write error.
+fn try_write_line(fd: std.os.Fd, json: str) -> bool needs { std.sys.Net } {
+    try {
+        write_line(fd, json)?
+        true
+    } catch {
+        e => {
+            let _ = e.code()
+            false
+        },
+    }
+}
+
+/// Probes whether a live daemon is currently accepting connections on `path`.
+fn probe_live_socket(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let probe_fd = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    std.sys.Net.close_quiet(move probe_fd)
+    true
+}
+
+/// Opens a `0o600` Unix domain socket listener at `path`.
+/// Refuses to unlink/hijack a socket if another live daemon is already listening on it.
+pub fn UnixServer.bind(path: str) -> UnixServer needs { std.sys.Unix, std.sys.Fs, std.sys.Net } fails { sb.core.DriverError } {
+    sb.core.validate_socket_path(path)?
+    ensure_socket_parent_dir(path)?
+
+    // Probe existing socket before unlinking so a second serve never hijacks a live daemon.
+    if std.sys.Fs.exists(path) ?? false {
+        if probe_live_socket(path) {
+            fail sb.core.DriverError.Refused {
+                message: "another relay daemon is already listening on Unix socket: $path",
+            }
+        }
+        let removed_stale = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        if !removed_stale {
+            fail sb.core.DriverError.Protocol {
+                message: "failed to remove stale Unix socket: $path",
+            }
+        }
+    }
+
+    let listener = try { std.sys.Unix.listen_with_mode(path, 32, 0o600)? } catch {
+        std.sys.IoError { .. } => fail sb.core.DriverError.Protocol {
+            message: "failed to listen on Unix socket (mode 0600): $path",
+        },
+    }
+    let _ = try_set_nonblocking(listener, true)
+    let expected_uid = std.os.current_euid() ?? 0
+    UnixServer {
+        path: path.clone(),
+        listener,
+        expected_uid,
+        waiters: Vec.new_linear<PollWaiter>(),
+    }
+}
+
+/// Accepts one pending client connection (if ready), verifies peer UID, serves one request line,
+/// and either replies immediately or parks the descriptor in `srv.waiters` for long-poll.
+/// Returns `true` if a connection was accepted and handled.
+pub fn UnixServer.accept_one(
+    mut srv: UnixServer,
+    mut hub: Hub,
+    now_ms: u64,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let conn = try { std.sys.Unix.accept(srv.listener)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok_uid = verify_peer_uid(conn, srv.expected_uid) ?? false
+    if !ok_uid {
+        let _ = try_write_line(conn, encode_error_reply("refused", "Unix socket peer UID mismatch"))
+        std.sys.Net.close_quiet(move conn)
+        return true
+    }
+
+    let line_opt = try { read_bounded_line_timeout(conn, MAX_LINE_BYTES, DEFAULT_READ_TIMEOUT_MS)? } catch {
+        e => {
+            let _ = try_write_line(conn, encode_error_reply(e.code(), e.message()))
+            std.sys.Net.close_quiet(move conn)
+            return true
+        },
+    }
+    match line_opt {
+        .None => {
+            std.sys.Net.close_quiet(move conn)
+        },
+        .Some(line) => {
+            match hub.handle_line(line, now_ms) {
+                HandleAction.Reply { json } => {
+                    let _ = try_write_line(conn, json)
+                    std.sys.Net.close_quiet(move conn)
+                },
+                HandleAction.WaitPoll { profile_id, timeout_ms } => {
+                    let clamped_ms = std.num.min(timeout_ms, MAX_POLL_TIMEOUT_MS)
+                    // Replace any stale parked poll waiter for the same profile_id.
+                    let old = std.mem.replace(mut srv.waiters, Vec.new_linear<PollWaiter>())
+                    let kept: Vec<PollWaiter> = Vec.new_linear<PollWaiter>()
+                    old.drain_with(|move w| {
+                        let PollWaiter { fd, profile_id: wpid, deadline_ms } = move w
+                        if wpid == profile_id {
+                            let _ = try_write_line(fd, encode_noop())
+                            std.sys.Net.close_quiet(move fd)
+                        } else {
+                            kept.push_linear(PollWaiter { fd: move fd, profile_id: wpid, deadline_ms })
+                        }
+                    })
+                    let deadline_ms = now_ms + clamped_ms
+                    kept.push_linear(PollWaiter { fd: move conn, profile_id, deadline_ms })
+                    let leftovers = std.mem.replace(mut srv.waiters, move kept)
+                    leftovers.drain_with(|move w| {
+                        let PollWaiter { fd, .. } = move w
+                        std.sys.Net.close_quiet(move fd)
+                    })
+                },
+            }
+        },
+    }
+    true
+}
+
+/// Flushes parked long-poll waiters that either have a queued RPC ready or reached their deadline.
+/// Returns the number of waiters replied to and closed.
+pub fn UnixServer.flush_waiters(
+    mut srv: UnixServer,
+    mut hub: Hub,
+    now_ms: u64,
+) -> u64 needs { std.sys.Net } {
+    let old = std.mem.replace(mut srv.waiters, Vec.new_linear<PollWaiter>())
+    let kept: Vec<PollWaiter> = Vec.new_linear<PollWaiter>()
+    let flushed: u64 = 0
+    old.drain_with(|move w| {
+        let PollWaiter { fd, profile_id, deadline_ms } = move w
+        if hub.take_next_rpc(profile_id) is .Some(rpc) {
+            let sent = try_write_line(fd, encode_rpc(rpc.id, rpc.method, rpc.params_json))
+            if !sent {
+                hub.requeue_rpc_front(profile_id, move rpc)
+            }
+            std.sys.Net.close_quiet(move fd)
+            flushed = flushed + 1
+        } else if now_ms >= deadline_ms {
+            let _ = try_write_line(fd, encode_noop())
+            std.sys.Net.close_quiet(move fd)
+            flushed = flushed + 1
+        } else {
+            kept.push_linear(PollWaiter { fd: move fd, profile_id, deadline_ms })
+        }
+    })
+    let leftovers = std.mem.replace(mut srv.waiters, move kept)
+    leftovers.drain_with(|move w| {
+        let PollWaiter { fd, .. } = move w
+        std.sys.Net.close_quiet(move fd)
+    })
+    flushed
+}
+
+fn pick_lex_first(best: Option<str>, candidate: str) -> Option<str> {
+    let replace = match best {
+        .None => true,
+        .Some(prev) => candidate < prev,
+    }
+    if replace { .Some(candidate.clone()) } else { best }
+}
+
+/// Lists all candidate `*.com.ncwade.safari-browse/s.sock` paths fitting within `sb.core.MAX_UNIX_SOCKET_PATH`.
+fn list_app_group_candidates(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if home_dir.is_empty() {
+        return out
+    }
+    let containers_dir = std.path.join(home_dir, "Library/Group Containers")
+    let entries = try { std.sys.Fs.list(containers_dir)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries.view_of() {
+        if entry.name.ends_with(".com.ncwade.safari-browse") {
+            let candidate = std.path.join(std.path.join(containers_dir, entry.name), "s.sock")
+            if candidate.len() < sb.core.MAX_UNIX_SOCKET_PATH {
+                out.push(candidate)
+            }
+        }
+    }
+    out
+}
+
+fn select_app_group_socket(candidates: Vec<str>, best_live: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let best_existing: Option<str> = .None
+    let best_any: Option<str> = .None
+    for candidate in candidates.view_of() {
+        if std.sys.Fs.exists(candidate) ?? false {
+            best_existing = pick_lex_first(best_existing, candidate)
+        }
+        best_any = pick_lex_first(best_any, candidate)
+    }
+    if best_live.is_some() {
+        best_live
+    } else if best_existing.is_some() {
+        best_existing
+    } else {
+        best_any
+    }
+}
+
+/// Discovers a sandboxed SafariBrowse App Group socket under
+/// `<home_dir>/Library/Group Containers/*.com.ncwade.safari-browse/s.sock`.
+/// Prefers an existing `s.sock` file over an empty stale container directory,
+/// breaking ties lexicographically. For live connect probing, use
+/// `discover_active_app_group_socket`.
+pub fn discover_app_group_socket(home_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates = list_app_group_candidates(home_dir)
+    select_app_group_socket(candidates, .None)
+}
+
+/// Discovers a sandboxed SafariBrowse App Group socket under
+/// `<home_dir>/Library/Group Containers/*.com.ncwade.safari-browse/s.sock`,
+/// preferring an active/connectable socket over stale containers.
+pub fn discover_active_app_group_socket(home_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let candidates = list_app_group_candidates(home_dir)
+    let best_live: Option<str> = .None
+    for candidate in candidates.view_of() {
+        if (std.sys.Fs.exists(candidate) ?? false) && probe_live_socket(candidate) {
+            best_live = pick_lex_first(best_live, candidate)
+        }
+    }
+    select_app_group_socket(candidates, best_live)
+}
+
+/// Cleanly closes all waiters, closes the listener fd, and unlinks the socket file.
+pub fn UnixServer.close(move srv: UnixServer) needs { std.sys.Net, std.sys.Fs } {
+    let UnixServer { path, listener, waiters, .. } = move srv
+    waiters.drain_with(|move w| {
+        let PollWaiter { fd, .. } = move w
+        let _ = try_write_line(fd, encode_noop())
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sys.Net.close_quiet(move listener)
+    let _ = remove_path_quiet(path)
+}

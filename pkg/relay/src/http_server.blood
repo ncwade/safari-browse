@@ -1,0 +1,140 @@
+namespace sb.relay;
+
+@derive(std.Json)
+struct ToolCallHttpResponse {
+    ok: bool,
+    text: str,
+    @std.Json(raw: true)
+    data: str,
+    @std.Json(omit_empty: true)
+    tab: Option<i64>,
+}
+
+fn is_allowed_host_header(host: str, port: u16) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    let pstr = std.text.show(port)
+    h == "127.0.0.1:${pstr}" || h == "localhost:${pstr}"
+}
+
+fn check_bearer_auth(auth_header: str, expected_token: str) -> bool {
+    if expected_token.is_empty() { return false }
+    let trimmed = auth_header.trim()
+    if trimmed.len() < 7 || !trimmed.is_char_boundary(7) { return false }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("bearer ") { return false }
+    let supplied = trimmed[7..trimmed.len()].trim()
+    constant_time_eq(supplied, expected_token)
+}
+
+fn route_http_request(
+    mut rs: Server,
+    req: ParsedHttpRequest,
+) -> (u16, str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    // DNS-rebinding protection: require Host to match loopback + bound port.
+    if !is_allowed_host_header(req.host, rs.state.port) {
+        return (403, r#"{"error":"forbidden Host header"}"#)
+    }
+    // CSRF protection: reject browser-initiated requests carrying Origin or non-"none" Sec-Fetch-Site.
+    if req.has_origin {
+        return (403, r#"{"error":"forbidden Origin header"}"#)
+    }
+    if !req.sec_fetch_site.is_empty() && !std.text.eq_ignore_ascii_case(req.sec_fetch_site, "none") {
+        return (403, r#"{"error":"forbidden Sec-Fetch-Site header"}"#)
+    }
+
+    // Unauthenticated liveness probe.
+    if req.path == "/version" && req.method == "GET" {
+        return (200, "{\"name\":\"safari-browse\",\"version\":${sb.core.json_quote(sb.core.VERSION)}}")
+    }
+
+    // Require per-boot bearer token on all other endpoints.
+    if !check_bearer_auth(req.authorization, rs.state.auth_token) {
+        return (401, r#"{"error":"unauthorized"}"#)
+    }
+
+    match req.path {
+        "/instructions" | "/profiles" | "/status" | "/tools" => {
+            if req.method != "GET" {
+                return (405, r#"{"error":"GET required"}"#)
+            }
+            match req.path {
+                "/instructions" => (200, "{\"instructions\":${sb.core.json_quote(RELAY_INSTRUCTIONS)}}"),
+                "/profiles" => (200, profiles_json(rs.state)),
+                "/status" => (200, status_json(rs.state)),
+                _ => (200, tools_catalog_json()),
+            }
+        }
+        "/settings" => {
+            if req.method == "GET" {
+                return (200, settings_to_json(rs.state.settings))
+            }
+            if req.method == "POST" {
+                let ct = std.text.ascii_lower_str(req.content_type)
+                if !ct.starts_with("application/json") {
+                    return (415, r#"{"error":"Content-Type: application/json required"}"#)
+                }
+                let c = std.json.Cursor.new(std.bytes.of_str(req.body))
+                if sb.core.opt_str(c, "key") is .Some(k) {
+                    let val = sb.core.str_or(c, "value", "")
+                    if apply_setting(mut rs.state.settings, k, val) is .Err(msg) {
+                        return (400, "{\"ok\":false,\"error\":${sb.core.json_quote(msg)}}")
+                    }
+                } else if apply_settings_json(mut rs.state.settings, req.body) is .Err(msg) {
+                    return (400, "{\"ok\":false,\"error\":${sb.core.json_quote(msg)}}")
+                }
+                return (200, settings_to_json(rs.state.settings))
+            }
+            (405, r#"{"error":"GET or POST required"}"#)
+        }
+        "/shutdown" => {
+            if req.method != "POST" {
+                return (405, r#"{"error":"POST required"}"#)
+            }
+            rs.state.shutdown = true
+            (200, r#"{"ok":true,"shutdown":true}"#)
+        }
+        "/tools/call" => {
+            if req.method != "POST" {
+                return (405, r#"{"error":"POST required"}"#)
+            }
+            let ct = std.text.ascii_lower_str(req.content_type)
+            if !ct.starts_with("application/json") {
+                return (415, r#"{"error":"Content-Type: application/json required"}"#)
+            }
+            let c = std.json.Cursor.new(std.bytes.of_str(req.body))
+            let name = sb.core.str_or(c, "name", "")
+            let args = sb.core.raw_field(c, "arguments", "{}")
+            let browser = sb.core.str_or(c, "browser", "")
+            let pid = sb.core.u64_or(c, "clientPid", 0)
+            let dr = dispatch_tool_live(mut rs, name, args, browser, pid.to_u32())
+            let body = std.json.encode(ToolCallHttpResponse {
+                ok: dr.ok,
+                text: dr.text,
+                data: if dr.json.is_empty() { "null" } else { dr.json },
+                tab: dr.tab,
+            })
+            (if dr.ok { 200 } else { 400 }, body)
+        }
+        _ => (404, r#"{"error":"not found"}"#),
+    }
+}
+
+fn handle_http_conn(
+    mut rs: Server,
+    move conn: std.os.Fd,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let (status, body) = match read_http_request(conn) {
+        .Ok(req) => route_http_request(mut rs, req),
+        .Err(msg) => {
+            let code: u16 = if msg.contains("timed out") {
+                408
+            } else if msg.contains("too large") {
+                413
+            } else {
+                400
+            }
+            (code, "{\"error\":${sb.core.json_quote(msg)}}")
+        }
+    }
+    write_http_json(move conn, status, body)
+}

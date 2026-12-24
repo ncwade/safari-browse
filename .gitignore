@@ -1,0 +1,14 @@
+.blood/
+.build/
+build/
+dist/
+dist-safari/
+target/
+*.dylib
+*.so
+*.a
+*.wasm
+*.o
+*.dSYM/
+safari-browse
+.DS_Store

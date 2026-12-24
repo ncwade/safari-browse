@@ -1,0 +1,190 @@
+namespace sb.relay;
+
+/// Short timeout for unauthenticated `/version` liveness probes (2s).
+pub const DEFAULT_HTTP_PROBE_TIMEOUT_MS: u64 = 2000;
+/// Generous default timeout for loopback tool calls and long-running overlays (6 min).
+pub const DEFAULT_HTTP_CLIENT_TIMEOUT_MS: u64 = 360000;
+/// Hard cap on HTTP response payload size read by the CLI client (32 MiB).
+pub const MAX_HTTP_CLIENT_RESPONSE_BYTES: u64 = 33554432;
+
+/// Response from a loopback HTTP request to the relay daemon.
+pub struct LoopbackResponse {
+    status: u16,
+    body: str,
+}
+
+/// Sends a single HTTP/1.1 request to `127.0.0.1:<port>` with optional bearer token,
+/// non-blocking send/receive deadlines (`timeout_ms`), and a hard response size cap.
+pub fn loopback_request_with_token_timeout(
+    port: u16,
+    method: str,
+    target: str,
+    body: str,
+    token: Option<str>,
+    timeout_ms: u64,
+) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock } {
+    let effective_timeout_ms: u64 = if timeout_ms > 0 { timeout_ms } else { DEFAULT_HTTP_CLIENT_TIMEOUT_MS }
+    let connect_ms = std.num.min(effective_timeout_ms, 5000u64)
+    let connect_ts = std.os.Timespec {
+        sec: (connect_ms / 1000).to_i64(),
+        nsec: ((connect_ms % 1000) * 1000000).to_i64(),
+    }
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f000001 },
+        port: port,
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_ts))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("relay is not listening on 127.0.0.1:${std.text.show(port)}")
+    }
+    if !set_socket_nonblocking(fd, true) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed setting HTTP client socket non-blocking")
+    }
+    let deadline_ms = (std.sys.Clock.now() / 1000000) + effective_timeout_ms
+
+    let body_bytes = std.bytes.of_str(body)
+    let req = std.bytes.Bytes.new()
+    req.push_str("${method} ${target} HTTP/1.1\r\n")
+    req.push_str("Host: 127.0.0.1:${std.text.show(port)}\r\n")
+    req.push_str("Connection: close\r\n")
+    if token is .Some(tok) {
+        if !tok.is_empty() {
+            req.push_str("Authorization: Bearer ${tok}\r\n")
+        }
+    }
+    if body_bytes.len() > 0 {
+        req.push_str("Content-Type: application/json\r\n")
+        req.push_str("Content-Length: ")
+        req.push_u64(body_bytes.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len() > 0 {
+        req.push_bytes(body_bytes.view_of())
+    }
+
+    let total = req.len()
+    let sent: u64 = 0
+    while sent < total {
+        if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("timed out sending HTTP request to relay")
+        }
+        let step: std.Result<Option<u64>, ()> = try {
+            .Ok(.Some(std.sys.Net.send_from(fd, req, sent)?))
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Ok(.None),
+            std.sys.IoError { .. } => .Err(()),
+        }
+        match step {
+            .Ok(.Some(n)) if n > 0 => sent = sent + n,
+            .Ok(.None) => {
+                if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("timed out sending HTTP request to relay")
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("failed sending HTTP request to relay")
+            }
+        }
+    }
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("timed out reading HTTP response from relay")
+        }
+        if resp.len() > MAX_HTTP_CLIENT_RESPONSE_BYTES {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("relay HTTP response exceeded ${std.text.show(MAX_HTTP_CLIENT_RESPONSE_BYTES)} byte limit")
+        }
+        let want = std.num.min(65536u64, MAX_HTTP_CLIENT_RESPONSE_BYTES - resp.len() + 1)
+        let step: std.Result<Option<u64>, ()> = try {
+            .Ok(.Some(std.sys.Net.recv_upto(fd, mut resp, want)?))
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Ok(.None),
+            std.sys.IoError { .. } => .Err(()),
+        }
+        match step {
+            .Ok(.Some(0)) => break,
+            .Ok(.Some(_)) => {
+                if resp.len() > MAX_HTTP_CLIENT_RESPONSE_BYTES {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("relay HTTP response exceeded ${std.text.show(MAX_HTTP_CLIENT_RESPONSE_BYTES)} byte limit")
+                }
+            }
+            .Ok(.None) => {
+                if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("timed out reading HTTP response from relay")
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("failed reading HTTP response from relay")
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    let raw = try { resp.to_str()? } catch { std.Malformed { .. } => return .Err("relay returned non-UTF-8 HTTP response") }
+    let sep = try { raw.find("\r\n\r\n")? } catch { NotFound { .. } => return .Err("relay returned malformed HTTP response") }
+    let head = raw[0..sep]
+    let resp_body = if sep + 4 <= raw.len() { raw[sep + 4..raw.len()].clone() } else { "" }
+    let status = parse_status_line(head)
+    .Ok(LoopbackResponse { status: status, body: resp_body })
+}
+
+/// Sends a single HTTP/1.1 request to `127.0.0.1:<port>` with optional bearer token and default timeout.
+pub fn loopback_request_with_token(
+    port: u16,
+    method: str,
+    target: str,
+    body: str,
+    token: Option<str>,
+) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock } {
+    loopback_request_with_token_timeout(port, method, target, body, token, DEFAULT_HTTP_CLIENT_TIMEOUT_MS)
+}
+
+/// Sends an authenticated HTTP/1.1 request to `127.0.0.1:<port>` reading the relay token from env/file.
+pub fn loopback_request(
+    port: u16,
+    method: str,
+    target: str,
+    body: str,
+) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let tok = load_client_token()
+    loopback_request_with_token_timeout(port, method, target, body, tok, DEFAULT_HTTP_CLIENT_TIMEOUT_MS)
+}
+
+fn parse_status_line(head: str) -> u16 {
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return 0 }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return 0 }
+    let code = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    if code > 65535 { 0 } else { code.to_u16() }
+}
+
+pub fn loopback_get(port: u16, target: str) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    loopback_request(port, "GET", target, "")
+}
+
+pub fn loopback_get_timeout(port: u16, target: str, timeout_ms: u64) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let tok = load_client_token()
+    loopback_request_with_token_timeout(port, "GET", target, "", tok, timeout_ms)
+}
+
+pub fn loopback_post(port: u16, target: str, body: str) -> std.Result<LoopbackResponse, str> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    loopback_request(port, "POST", target, body)
+}

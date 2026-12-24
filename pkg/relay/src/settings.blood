@@ -1,0 +1,115 @@
+namespace sb.relay;
+
+pub const DEFAULT_PORT: u16 = 19989;
+pub const DEFAULT_IDLE_TAB_TTL_MS: u64 = 1800000;
+/// Maximum allowed `idleTabTtlMs` (30 days) to prevent `u64` overflow in ns conversion.
+pub const MAX_IDLE_TAB_TTL_MS: u64 = 2592000000;
+
+/// Persistent relay settings matching `anomalyco/browse`.
+/// Agent `settings` tool is strictly read-only; mutations go through CLI `safari-browse set` -> `POST /settings`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    allow_visible_capture: bool,
+    idle_tab_ttl_ms: u64,
+    file_dir: str,
+    file_roots: Vec<str>,
+}
+
+pub fn default_settings(file_dir: str) -> Settings {
+    let roots: Vec<str> = if file_dir.is_empty() { [] } else { [file_dir.clone()] }
+    Settings {
+        allow_visible_capture: false,
+        idle_tab_ttl_ms: DEFAULT_IDLE_TAB_TTL_MS,
+        file_dir: file_dir.clone(),
+        file_roots: roots,
+    }
+}
+
+fn parse_bool_val(raw: str) -> Option<bool> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "true" || s == "1" || s == "yes" || s == "on" { return .Some(true) }
+    if s == "false" || s == "0" || s == "no" || s == "off" { return .Some(false) }
+    .None
+}
+
+/// Applies a single setting update by key and string value.
+pub fn apply_setting(mut s: Settings, key: str, raw_value: str) -> std.Result<(), str> {
+    let k = key.trim()
+    if k == "allowVisibleCapture" || k == "allow_visible_capture" {
+        match parse_bool_val(raw_value) {
+            .Some(v) => { s.allow_visible_capture = v; return .Ok(()) }
+            .None => return .Err("allowVisibleCapture expects true or false")
+        }
+    }
+    if k == "idleTabTtlMs" || k == "idle_tab_ttl_ms" {
+        let v = try {
+            std.num.parse_u64(raw_value.trim())?
+        } catch {
+            std.Malformed { .. } => return .Err("idleTabTtlMs expects a non-negative integer"),
+            std.Overflow { .. } => return .Err("idleTabTtlMs value is too large"),
+        }
+        s.idle_tab_ttl_ms = std.num.min(v, MAX_IDLE_TAB_TTL_MS)
+        return .Ok(())
+    }
+    .Err("unknown setting '${k}' (valid: allowVisibleCapture, idleTabTtlMs)")
+}
+
+/// Serializes settings to JSON.
+pub fn settings_to_json(s: Settings) -> str {
+    std.json.encode(s)
+}
+
+/// Strictly validates and atomically applies settings fields from a JSON object payload.
+/// Rejects malformed JSON, non-objects, trailing tokens, duplicate or unknown keys, and mismatched value types.
+pub fn apply_settings_json(mut s: Settings, json: str) -> std.Result<(), str> {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return .Err("settings payload must be a JSON object")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let next = s.clone()
+    let seen_capture = false
+    let seen_ttl = false
+    loop {
+        let f_opt: Option<std.json.Field> = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => return .Err("malformed settings JSON object"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k = try { f.key_str()? } catch {
+                    std.json.Bad { .. } => return .Err("invalid setting key in JSON object"),
+                }
+                match k {
+                    "allowVisibleCapture" | "allow_visible_capture" => {
+                        if seen_capture {
+                            return .Err("duplicate setting 'allowVisibleCapture'")
+                        }
+                        seen_capture = true
+                        let v = try { f.value.as_bool()? } catch {
+                            std.json.Bad { .. } => return .Err("allowVisibleCapture expects a boolean"),
+                        }
+                        next.allow_visible_capture = v
+                    }
+                    "idleTabTtlMs" | "idle_tab_ttl_ms" => {
+                        if seen_ttl {
+                            return .Err("duplicate setting 'idleTabTtlMs'")
+                        }
+                        seen_ttl = true
+                        let v = try { f.value.as_u64()? } catch {
+                            std.json.Bad { .. } => return .Err("idleTabTtlMs expects a non-negative integer"),
+                        }
+                        next.idle_tab_ttl_ms = std.num.min(v, MAX_IDLE_TAB_TTL_MS)
+                    }
+                    _ => return .Err("unknown setting '${k}' (valid: allowVisibleCapture, idleTabTtlMs)"),
+                }
+            }
+        }
+    }
+    if !cur.at_end() {
+        return .Err("trailing data after settings JSON object")
+    }
+    s = next
+    .Ok(())
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "sb.relay"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "sb.core" }
+        Dep { name: "sb.transport", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

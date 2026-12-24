@@ -1,0 +1,353 @@
+namespace sb.relay;
+
+/// Maximum HTTP request header section size (16 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16384;
+/// Bounded wall-clock deadline for reading a loopback HTTP request (5s, prevents Slow-Loris hangs).
+pub const DEFAULT_HTTP_READ_TIMEOUT_MS: u64 = 5000;
+
+/// Parsed incoming HTTP/1.1 request on the relay loopback API.
+pub struct ParsedHttpRequest {
+    method: str,
+    path: str,
+    body: str,
+    host: str,
+    has_origin: bool,
+    sec_fetch_site: str,
+    authorization: str,
+    content_type: str,
+}
+
+struct ParsedHttpHead {
+    method: str,
+    path: str,
+    content_length: u64,
+    host: str,
+    has_origin: bool,
+    sec_fetch_site: str,
+    authorization: str,
+    content_type: str,
+}
+
+fn empty_http_head() -> ParsedHttpHead {
+    ParsedHttpHead {
+        method: "",
+        path: "",
+        content_length: 0,
+        host: "",
+        has_origin: false,
+        sec_fetch_site: "",
+        authorization: "",
+        content_type: "",
+    }
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn set_socket_nonblocking(fd: std.os.Fd, on: bool) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads a single HTTP/1.1 request from a connected loopback TCP socket with bounded size and read deadline.
+/// Always restores blocking mode on `fd` before returning.
+pub fn read_http_request(fd: std.os.Fd) -> std.Result<ParsedHttpRequest, str> needs { std.sys.Net, std.sys.Clock } {
+    if !set_socket_nonblocking(fd, true) {
+        return .Err("failed setting HTTP socket non-blocking")
+    }
+    let res = read_http_request_inner(fd)
+    let _ = set_socket_nonblocking(fd, false)
+    res
+}
+
+fn read_http_request_inner(fd: std.os.Fd) -> std.Result<ParsedHttpRequest, str> needs { std.sys.Net, std.sys.Clock } {
+    let deadline_ms = (std.sys.Clock.now() / 1000000) + DEFAULT_HTTP_READ_TIMEOUT_MS
+    let buf = std.bytes.Bytes.new()
+    let header_end: u64 = 0
+    let has_head = false
+    let head = empty_http_head()
+    let max_bytes: u64 = sb.transport.MAX_LINE_BYTES
+
+    loop {
+        if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+            return .Err("HTTP read timed out")
+        }
+        if !has_head {
+            if find_header_end(buf.view_of()) is .Some(end) {
+                if end > MAX_HTTP_HEADER_BYTES {
+                    return .Err("HTTP headers too large")
+                }
+                header_end = end
+                has_head = true
+                let hstr = try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch {
+                    std.Malformed { .. } => return .Err("invalid UTF-8 in HTTP headers")
+                }
+                // Decode, validate, and parse headers in a single pass before reading the body.
+                head = parse_and_validate_http_head(hstr)?
+                // Check Content-Length BEFORE adding header_end + 4 to prevent u64 overflow.
+                if head.content_length > max_bytes {
+                    return .Err("HTTP request body too large")
+                }
+            } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return .Err("HTTP headers too large")
+            }
+        }
+        if has_head {
+            let body_start = header_end + 4
+            if buf.len() >= body_start + head.content_length {
+                break
+            }
+        }
+        if buf.len() > max_bytes + MAX_HTTP_HEADER_BYTES + 4 {
+            return .Err("HTTP request body too large")
+        }
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 65536)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            std.sys.IoError { .. } => return .Err("HTTP read error"),
+        }
+        match n_opt {
+            .None => {
+                if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+                    return .Err("HTTP read timed out")
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+            .Some(n) => {
+                if n == 0 {
+                    if !has_head { return .Err("EOF before HTTP headers") }
+                    let body_start = header_end + 4
+                    if buf.len() < body_start + head.content_length {
+                        return .Err("truncated request body")
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let body_start = header_end + 4
+    let body_end = body_start + std.num.min(head.content_length, buf.len() - body_start)
+    let body = if body_end > body_start {
+        try { std.text.from_utf8_slice(buf.view_of()[body_start..body_end])? } catch {
+            std.Malformed { .. } => return .Err("invalid UTF-8 body")
+        }
+    } else {
+        ""
+    }
+    .Ok(ParsedHttpRequest {
+        method: head.method,
+        path: head.path,
+        body: body,
+        host: head.host,
+        has_origin: head.has_origin,
+        sec_fetch_site: head.sec_fetch_site,
+        authorization: head.authorization,
+        content_type: head.content_type,
+    })
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return true
+    }
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+        || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96
+        || b == 124 || b == 126
+}
+
+fn is_http_token(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !is_http_token_byte(bytes[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn has_ctl_or_space(s: str, allow_space: bool) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 127 || b < (if allow_space { 32 } else { 33 }) {
+            // Allow HTAB (9) inside header values only.
+            if !(allow_space && b == 9) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Validates HTTP/1.x request line and headers (rejects CTLs, Transfer-Encoding, duplicate Content-Length).
+pub fn validate_http_head(head_str: str) -> std.Result<(), str> {
+    let _ = parse_and_validate_http_head(head_str)?
+    .Ok(())
+}
+
+fn parse_and_validate_http_head(head_str: str) -> std.Result<ParsedHttpHead, str> {
+    let lines = head_str.split("\r\n")
+    if lines.len() == 0 || lines[0].is_empty() {
+        return .Err("empty HTTP request")
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3 {
+        return .Err("malformed HTTP request line")
+    }
+    if !is_http_token(req_parts[0]) {
+        return .Err("invalid HTTP method token")
+    }
+    let target = req_parts[1]
+    if target.is_empty() || has_ctl_or_space(target, false) {
+        return .Err("invalid HTTP request target")
+    }
+    if req_parts[2] != "HTTP/1.1" && req_parts[2] != "HTTP/1.0" {
+        return .Err("unsupported HTTP version")
+    }
+
+    let path = match try target.find("?") {
+        .Ok(qi) => target[0..qi].clone(),
+        .Err(_) => target.clone(),
+    }
+    let out = ParsedHttpHead {
+        method: req_parts[0].clone(),
+        path: path,
+        content_length: 0,
+        host: "",
+        has_origin: false,
+        sec_fetch_site: "",
+        authorization: "",
+        content_type: "",
+    }
+
+    let seen_content_length = false
+    let seen_host = false
+    let seen_sec_fetch_site = false
+    let seen_authorization = false
+    let seen_content_type = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        let colon = match try line.find(":") {
+            .Ok(ci) => ci,
+            .Err(_) => return .Err("malformed HTTP header line"),
+        }
+        let name_raw = line[0..colon].clone()
+        if !is_http_token(name_raw) {
+            return .Err("invalid HTTP header name")
+        }
+        let val_raw = line[colon + 1..line.len()]
+        if has_ctl_or_space(val_raw, true) {
+            return .Err("control character in HTTP header value")
+        }
+        let name = std.text.ascii_lower_str(name_raw)
+        let val = val_raw.trim()
+        match name {
+            "transfer-encoding" => return .Err("Transfer-Encoding is rejected"),
+            "host" => {
+                if seen_host { return .Err("duplicate Host header rejected") }
+                seen_host = true
+                out.host = val.clone()
+            }
+            "origin" => {
+                out.has_origin = true
+            }
+            "sec-fetch-site" => {
+                if seen_sec_fetch_site { return .Err("duplicate Sec-Fetch-Site header rejected") }
+                seen_sec_fetch_site = true
+                out.sec_fetch_site = val.clone()
+            }
+            "authorization" => {
+                if seen_authorization { return .Err("duplicate Authorization header rejected") }
+                seen_authorization = true
+                out.authorization = val.clone()
+            }
+            "content-type" => {
+                if seen_content_type { return .Err("duplicate Content-Type header rejected") }
+                seen_content_type = true
+                out.content_type = val.clone()
+            }
+            "content-length" => {
+                if seen_content_length {
+                    return .Err("duplicate Content-Length header rejected")
+                }
+                seen_content_length = true
+                if val.is_empty() {
+                    return .Err("empty Content-Length header")
+                }
+                let tb = std.bytes.of_str(val)
+                let ti: u64 = 0
+                while ti < tb.len() {
+                    if tb[ti] < 48 || tb[ti] > 57 {
+                        return .Err("invalid Content-Length header")
+                    }
+                    ti = ti + 1
+                }
+                out.content_length = try { std.num.parse_u64(val)? } catch {
+                    std.Malformed { .. } => return .Err("invalid Content-Length header"),
+                    std.Overflow { .. } => return .Err("HTTP request body too large"),
+                }
+            }
+            _ => (),
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+fn status_reason(code: u16) -> str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+/// Writes an HTTP/1.1 JSON response over a blocking socket (looping until all bytes are sent) and closes it.
+pub fn write_http_json(move fd: std.os.Fd, status: u16, json_body: str) needs { std.sys.Net } {
+    let _ = set_socket_nonblocking(fd, false)
+    let body_bytes = std.bytes.of_str(json_body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${std.text.show(status)} ${status_reason(status)}\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Content-Length: ")
+    out.push_u64(body_bytes.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body_bytes.view_of())
+    let total = out.len()
+    let sent: u64 = 0
+    while sent < total {
+        match try std.sys.Net.send_from(fd, out, sent) {
+            .Ok(n) if n > 0 => sent = sent + n,
+            _ => break,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}

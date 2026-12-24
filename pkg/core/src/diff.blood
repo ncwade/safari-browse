@@ -1,0 +1,59 @@
+namespace sb.core;
+
+/// Result of comparing two base64-encoded screenshots.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct DiffMetrics {
+    identical: bool,
+    before_bytes: u64,
+    after_bytes: u64,
+    changed_bytes: u64,
+    length_delta: i64,
+    diff_ratio: f64,
+    exceeds_threshold: bool,
+}
+
+/// Compares two base64-encoded screenshot payloads byte-for-byte.
+pub fn diff_screenshots_base64(
+    before_b64: str,
+    after_b64: str,
+    threshold: f64,
+) -> DiffMetrics fails { DriverError } {
+    let before = try { std.enc.base64_decode_vec(std.bytes.of_str(before_b64.trim()).view_of(), .Standard)? } catch {
+        std.Malformed { .. } => fail DriverError.Protocol { message: "invalid base64 in 'beforeBase64'" },
+    }
+    let after = try { std.enc.base64_decode_vec(std.bytes.of_str(after_b64.trim()).view_of(), .Standard)? } catch {
+        std.Malformed { .. } => fail DriverError.Protocol { message: "invalid base64 in 'afterBase64'" },
+    }
+
+    let len_a = before.len()
+    let len_b = after.len()
+    let min_len = std.num.min(len_a, len_b)
+    let max_len = std.num.max(len_a, len_b)
+
+    let changed: u64 = max_len - min_len
+    let va = before.view_of()
+    let vb = after.view_of()
+    let i: u64 = 0
+    while i < min_len {
+        if va[i] != vb[i] {
+            changed = changed + 1
+        }
+        i = i + 1
+    }
+
+    let ratio: f64 = if max_len == 0 {
+        0.0
+    } else {
+        changed.to_f64() / max_len.to_f64()
+    }
+    let delta: i64 = len_b.to_i64() - len_a.to_i64()
+    DiffMetrics {
+        identical: changed == 0,
+        before_bytes: len_a,
+        after_bytes: len_b,
+        changed_bytes: changed,
+        length_delta: delta,
+        diff_ratio: ratio,
+        exceeds_threshold: ratio > threshold,
+    }
+}

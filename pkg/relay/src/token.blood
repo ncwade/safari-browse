@@ -1,0 +1,114 @@
+namespace sb.relay;
+
+/// Default token filename inside the state directory.
+pub const DEFAULT_TOKEN_REL: str = ".local/state/safari-browse/relay.token";
+
+/// Resolves the relay bearer token file path (UID-scoped under `/tmp` when `$HOME` is unset).
+pub fn resolve_token_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SAFARI_BROWSE_TOKEN_FILE") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        return std.path.join(h, DEFAULT_TOKEN_REL)
+    }
+    let uid = std.os.current_euid() ?? 0
+    "/tmp/safari-browse-${uid}/relay.token"
+}
+
+/// Generates a cryptographically random 256-bit (64-hex-char) bearer token.
+pub fn generate_bearer_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Atomically writes `token` with mode `0o600` via a sibling temp file (`${path}.tmp.${pid}`)
+/// and `rename` (creating parent dir recursively with `0o700` when missing).
+pub fn write_token_file(path: str, token: str) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "/" && parent != "." {
+            let dir_res: std.Result<(), str> = try {
+                sb.transport.create_dir_all_mode(parent, 0o700)?
+                .Ok(())
+            } catch {
+                e => .Err(e.message()),
+            }
+            if dir_res is .Err(msg) {
+                return .Err(msg)
+            }
+        }
+    }
+    let tmp_path = "${path}.tmp.${std.text.show(std.sys.Process.pid())}"
+    let clean_tmp: std.Result<(), str> = try {
+        std.sys.Fs.remove(tmp_path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(()),
+        std.sys.IoError { .. } => .Err("failed to clear stale temp token file '${tmp_path}'"),
+    }
+    if clean_tmp is .Err(msg) {
+        return .Err(msg)
+    }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .ReadWriteCreateNew, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp token file '${tmp_path}' with mode 0600"),
+    }
+    let write_res: std.Result<(), str> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(token).view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write temp token file '${tmp_path}'"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(msg) {
+        unlink_token_file(tmp_path)
+        return .Err(msg)
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => {
+            unlink_token_file(tmp_path)
+            .Err("failed to atomically replace token file '${path}'")
+        }
+    }
+}
+
+/// Best-effort removal of the relay bearer token file on clean shutdown.
+pub fn unlink_token_file(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Loads the bearer token for a client (`SAFARI_BROWSE_TOKEN` -> `SAFARI_BROWSE_TOKEN_FILE` -> default path).
+pub fn load_client_token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("SAFARI_BROWSE_TOKEN") is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    let path = resolve_token_path()
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match raw_opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+/// Constant-time string comparison for bearer token verification.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}

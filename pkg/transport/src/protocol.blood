@@ -1,0 +1,345 @@
+namespace sb.transport;
+
+pub const MAX_LINE_BYTES: u64 = 16777216 // 16 MiB, aligned with UnixSocketBridge.swift
+pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 25000
+pub const MAX_POLL_TIMEOUT_MS: u64 = 60000
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 5000
+pub const HELPERS_VERSION: str = "safari-webext-v1"
+
+pub const PKG_SCRIPT_DEMONSTRATE_INSTALL: str = "demonstrate-install"
+pub const PKG_SCRIPT_DEMONSTRATE_REMOVE: str = "demonstrate-remove"
+pub const PKG_SCRIPT_DEMONSTRATE_TAKE: str = "demonstrate-take"
+pub const PKG_SCRIPT_HANDOFF_INSTALL: str = "handoff-install"
+pub const PKG_SCRIPT_HANDOFF_REMOVE: str = "handoff-remove"
+pub const PKG_SCRIPT_HANDOFF_WAIT: str = "handoff-wait"
+pub const PKG_SCRIPT_LABELS: str = "labels"
+pub const PKG_SCRIPT_TAB_INFO: str = "tab-info"
+
+pub const PACKAGED_SCRIPTS: [str; 8] = [
+    PKG_SCRIPT_DEMONSTRATE_INSTALL,
+    PKG_SCRIPT_DEMONSTRATE_REMOVE,
+    PKG_SCRIPT_DEMONSTRATE_TAKE,
+    PKG_SCRIPT_HANDOFF_INSTALL,
+    PKG_SCRIPT_HANDOFF_REMOVE,
+    PKG_SCRIPT_HANDOFF_WAIT,
+    PKG_SCRIPT_LABELS,
+    PKG_SCRIPT_TAB_INFO,
+]
+
+pub const EVT_TAB_CREATED: str = "tab.created"
+pub const EVT_TAB_REMOVED: str = "tab.removed"
+pub const EVT_NAV_COMMITTED: str = "nav.committed"
+pub const EVT_NAV_DOM_CONTENT_LOADED: str = "nav.domContentLoaded"
+pub const EVT_NAV_COMPLETED: str = "nav.completed"
+pub const EVT_NAV_URL_CHANGED: str = "nav.urlChanged"
+pub const EVT_NET_STARTED: str = "net.started"
+pub const EVT_NET_HEADERS: str = "net.headers"
+pub const EVT_NET_FINISHED: str = "net.finished"
+pub const EVT_NET_FAILED: str = "net.failed"
+pub const EVT_TAB_LENT: str = "tab.lent"
+pub const EVT_TAB_UNSHARED: str = "tab.unshared"
+
+pub const ALLOWED_EVENTS: [str; 12] = [
+    EVT_TAB_CREATED,
+    EVT_TAB_REMOVED,
+    EVT_NAV_COMMITTED,
+    EVT_NAV_DOM_CONTENT_LOADED,
+    EVT_NAV_COMPLETED,
+    EVT_NAV_URL_CHANGED,
+    EVT_NET_STARTED,
+    EVT_NET_HEADERS,
+    EVT_NET_FINISHED,
+    EVT_NET_FAILED,
+    EVT_TAB_LENT,
+    EVT_TAB_UNSHARED,
+]
+
+pub const RPC_TABS_LIST: str = "tabs.list"
+pub const RPC_TABS_CREATE: str = "tabs.create"
+pub const RPC_TABS_CLOSE: str = "tabs.close"
+pub const RPC_TABS_RELEASE: str = "tabs.release"
+pub const RPC_TABS_CAPTURE_NETWORK: str = "tabs.captureNetwork"
+pub const RPC_TABS_NAVIGATE: str = "tabs.navigate"
+pub const RPC_TABS_RELOAD: str = "tabs.reload"
+pub const RPC_TABS_HISTORY: str = "tabs.history"
+pub const RPC_TABS_SCREENSHOT: str = "tabs.screenshot"
+pub const RPC_FRAME_RPC: str = "frame.rpc"
+pub const RPC_FRAME_EVAL_MAIN: str = "frame.evalMain"
+
+pub const RPC_METHODS: [str; 11] = [
+    RPC_TABS_LIST,
+    RPC_TABS_CREATE,
+    RPC_TABS_CLOSE,
+    RPC_TABS_RELEASE,
+    RPC_TABS_CAPTURE_NETWORK,
+    RPC_TABS_NAVIGATE,
+    RPC_TABS_RELOAD,
+    RPC_TABS_HISTORY,
+    RPC_TABS_SCREENSHOT,
+    RPC_FRAME_RPC,
+    RPC_FRAME_EVAL_MAIN,
+]
+
+/// Inbound newline-delimited JSON messages from SafariWebExtensionHandler.
+@derive(std.Eq, std.Show)
+pub enum InboundMsg {
+    Hello {
+        profile_id: str,
+        profile_name: str,
+        browser: str,
+        browser_version: str,
+        capabilities: Vec<str>,
+        helpers_version: str,
+    },
+    Poll {
+        profile_id: str,
+        timeout_ms: u64,
+    },
+    ReplyOk {
+        profile_id: str,
+        id: str,
+        result_json: str,
+    },
+    ReplyErr {
+        profile_id: str,
+        id: str,
+        code: str,
+        message: str,
+    },
+    Event {
+        profile_id: str,
+        seq: u64,
+        event: str,
+        params_json: str,
+    },
+}
+
+/// Queued RPC request sent to a polling WebExtension profile.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RpcRequest {
+    id: str,
+    method: str,
+    params_json: str,
+}
+
+/// Reply received from the WebExtension for a correlated RPC request.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PendingReply {
+    ok: bool,
+    result_json: str,
+    error_code: str,
+    error_message: str,
+}
+
+/// Parses one inbound JSON line from SafariWebExtensionHandler.
+/// Rejects lines larger than `MAX_LINE_BYTES` or malformed frames with `DriverError.Protocol`.
+pub fn parse_inbound_line(line: str) -> InboundMsg fails { sb.core.DriverError } {
+    if line.len() > MAX_LINE_BYTES {
+        let sz = line.len()
+        fail sb.core.DriverError.Protocol {
+            message: "inbound frame too large: $sz bytes (max $MAX_LINE_BYTES)",
+        }
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail sb.core.DriverError.Protocol { message: "empty inbound JSON frame" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let msg_type = try { cur.opt_str("type")? } catch {
+        std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid JSON in inbound frame" },
+    }
+    let t = match msg_type {
+        .Some(v) => v,
+        .None => fail sb.core.DriverError.Protocol { message: "missing 'type' field in inbound frame" },
+    }
+
+    match t {
+        "hello" => {
+            let profile_id = try { cur.opt_str("profileId")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid hello.profileId" },
+            } ?? ""
+            if profile_id.is_empty() {
+                fail sb.core.DriverError.Protocol { message: "hello requires non-empty profileId" }
+            }
+            let profile_name = cur.str_or("profileName", profile_id) ?? profile_id.clone()
+            let browser = cur.str_or("browser", "Safari") ?? "Safari"
+            let browser_version = cur.str_or("browserVersion", "unknown") ?? "unknown"
+            let helpers_version = cur.str_or("helpersVersion", HELPERS_VERSION) ?? HELPERS_VERSION
+            let capabilities = sb.core.str_vec(cur, "capabilities")
+            InboundMsg.Hello {
+                profile_id,
+                profile_name,
+                browser,
+                browser_version,
+                capabilities,
+                helpers_version,
+            }
+        },
+        "poll" => {
+            let profile_id = try { cur.opt_str("profileId")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid poll.profileId" },
+            } ?? ""
+            if profile_id.is_empty() {
+                fail sb.core.DriverError.Protocol { message: "poll requires non-empty profileId" }
+            }
+            let raw_timeout_ms = cur.u64_or("timeoutMs", DEFAULT_POLL_TIMEOUT_MS) ?? DEFAULT_POLL_TIMEOUT_MS
+            let timeout_ms = std.num.min(raw_timeout_ms, MAX_POLL_TIMEOUT_MS)
+            InboundMsg.Poll { profile_id, timeout_ms }
+        },
+        "reply" => {
+            let profile_id = try { cur.opt_str("profileId")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid reply.profileId" },
+            } ?? ""
+            let id = try { cur.opt_str("id")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid reply.id" },
+            } ?? ""
+            if profile_id.is_empty() || id.is_empty() {
+                fail sb.core.DriverError.Protocol { message: "reply requires non-empty profileId and id" }
+            }
+            let ok = try { cur.bool_or("ok", false)? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid reply.ok" },
+            }
+            if ok {
+                let result_json = sb.core.raw_field(cur, "result", "null")
+                InboundMsg.ReplyOk { profile_id, id, result_json }
+            } else {
+                let code = "protocol"
+                let message = "extension RPC failed"
+                if (cur.opt_field("error") ?? .None) is .Some(err_cur) {
+                    code = sb.core.str_or(err_cur, "code", "protocol")
+                    message = sb.core.str_or(err_cur, "message", "extension RPC failed")
+                }
+                InboundMsg.ReplyErr { profile_id, id, code, message }
+            }
+        },
+        "event" => {
+            let profile_id = try { cur.opt_str("profileId")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid event.profileId" },
+            } ?? ""
+            let event = try { cur.opt_str("event")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid event.event" },
+            } ?? ""
+            if profile_id.is_empty() || event.is_empty() {
+                fail sb.core.DriverError.Protocol { message: "event requires non-empty profileId and event" }
+            }
+            let seq = try { cur.opt_u64("seq")? } catch {
+                std.json.Bad { .. } => fail sb.core.DriverError.Protocol { message: "invalid event.seq" },
+            }
+            let seq_val = match seq {
+                .Some(n) => n,
+                .None => fail sb.core.DriverError.Protocol { message: "event requires integer seq" },
+            }
+            let params_json = sb.core.raw_field(cur, "params", "{}")
+            InboundMsg.Event { profile_id, seq: seq_val, event, params_json }
+        },
+        _ => fail sb.core.DriverError.Protocol { message: "unknown inbound message type: $t" },
+    }
+}
+
+@derive(std.Json)
+priv struct HelloOkWire {
+    @std.Json(rename: "type")
+    kind: str = "hello_ok",
+    @std.Json(rename: "browserId")
+    browser_id: str,
+    @std.Json(rename: "browserName")
+    browser_name: str,
+}
+
+@derive(std.Json)
+priv struct RpcWire {
+    @std.Json(rename: "type")
+    kind: str = "rpc",
+    id: str,
+    method: str,
+    @std.Json(raw: true)
+    params: str,
+}
+
+@derive(std.Json)
+priv struct TypeOnlyWire {
+    @std.Json(rename: "type")
+    kind: str,
+}
+
+@derive(std.Json)
+priv struct ErrorBodyWire {
+    code: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct ErrorReplyWire {
+    @std.Json(rename: "type")
+    kind: str = "error",
+    error: ErrorBodyWire,
+}
+
+pub fn encode_hello_ok(browser_id: str, browser_name: str) -> str {
+    std.json.encode(HelloOkWire { browser_id: browser_id.clone(), browser_name: browser_name.clone() })
+}
+
+pub fn encode_rpc(id: str, method: str, params_json: str) -> str {
+    let p = if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
+    std.json.encode(RpcWire { id: id.clone(), method: method.clone(), params: p })
+}
+
+pub fn encode_noop() -> str {
+    std.json.encode(TypeOnlyWire { kind: "noop" })
+}
+
+pub fn encode_ack() -> str {
+    std.json.encode(TypeOnlyWire { kind: "ack" })
+}
+
+pub fn encode_error_reply(code: str, message: str) -> str {
+    std.json.encode(ErrorReplyWire {
+        error: ErrorBodyWire { code: code.clone(), message: message.clone() },
+    })
+}
+
+/// Resolves and validates the relay Unix socket path from `$SAFARI_BROWSE_SOCKET` / `$HOME` values.
+pub fn resolve_socket_path_from(override_env: Option<str>, home_dir: Option<str>) -> str fails { sb.core.DriverError } {
+    let path = sb.core.default_socket_path_from(override_env, home_dir)
+    sb.core.validate_socket_path(path)?
+    path
+}
+
+/// Creates directory `path` and any missing ancestors with mode `mode`.
+pub fn create_dir_all_mode(path: str, mode: u32) needs { std.sys.Fs } fails { sb.core.DriverError } {
+    if std.sys.Fs.exists(path) ?? false {
+        return ()
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() && parent != "/" && parent != "." && parent != path {
+            if !(std.sys.Fs.exists(parent) ?? false) {
+                create_dir_all_mode(parent, mode)?
+            }
+        }
+    }
+    try { std.sys.Fs.create_dir_mode(path, mode)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists {
+                fail sb.core.DriverError.Protocol {
+                    message: "failed to create socket parent directory (mode 0700): $path",
+                }
+            }
+        },
+    }
+}
+
+/// Ensures the parent directory of `socket_path` exists; newly created directories use mode `0o700`.
+/// Note: `std.sys.Fs` does not expose `chmod`, so pre-existing directories keep their current mode.
+pub fn ensure_socket_parent_dir(socket_path: str) needs { std.sys.Fs } fails { sb.core.DriverError } {
+    let parent = try { std.path.parent(socket_path)? } catch {
+        std.NotFound { .. } => return (),
+    }
+    if parent.is_empty() || parent == "/" || parent == "." {
+        return ()
+    }
+    create_dir_all_mode(parent, 0o700)?
+}

@@ -1,0 +1,698 @@
+namespace sb.relay;
+
+test "settings parse, validate, and reject unsupported keys" {
+    let s = default_settings("/tmp/sb-files")
+    assert !s.allow_visible_capture
+    assert s.idle_tab_ttl_ms == DEFAULT_IDLE_TAB_TTL_MS
+
+    assert apply_setting(mut s, "allowVisibleCapture", "true").is_ok()
+    assert s.allow_visible_capture
+
+    // Unsupported setting keys must be rejected and absent from JSON.
+    for bad in ["allowIsolatedEvalFallback", "humanInput", "agentWindow", "noSuchKey"] {
+        assert apply_setting(mut s, bad, "true").is_err()
+    }
+    assert apply_setting(mut s, "idleTabTtlMs", "60000").is_ok()
+    assert s.idle_tab_ttl_ms == 60000
+    assert apply_setting(mut s, "allowVisibleCapture", "maybe").is_err()
+
+    let json = settings_to_json(s)
+    assert json.contains(r#""allowVisibleCapture":true"#)
+    assert json.contains(r#""idleTabTtlMs":60000"#)
+    for omitted in ["allowIsolatedEvalFallback", "humanInput", "agentWindow"] {
+        assert !json.contains(omitted)
+    }
+
+    let mutation_cases: [(str, bool)] = [
+        (r#"{"allowVisibleCapture":true}"#, true),
+        (r#"{}"#, false),
+        (r#"{"browser":"work"}"#, false),
+        (r#"{"action":"get"}"#, false),
+        (r#"{"key":"allowVisibleCapture","value":"true"}"#, true),
+        (r#"{"idleTabTtlMs":"0"}"#, true),
+        (r#"{"action":"SET"}"#, true),
+    ]
+    for (payload, expected) in mutation_cases {
+        assert settings_args_attempt_mutation(payload) == expected
+    }
+
+    // Huge idleTabTtlMs clamps to MAX_IDLE_TAB_TTL_MS without overflow.
+    assert apply_setting(mut s, "idleTabTtlMs", "18446744073709551615").is_ok()
+    assert s.idle_tab_ttl_ms == MAX_IDLE_TAB_TTL_MS
+    let _ = collect_expired_tabs(new_tab_registry(), 10000000000, 18446744073709551615)
+}
+
+test "tab registry keys by (profile_id, tab_id), preserves keep_visible separately from active, and fails closed on ambiguity" {
+    let reg = new_tab_registry()
+    assert !is_owned(reg, "work-1", 10)
+    assert check_tab_writable(reg, "work-1", 10).is_err()
+    assert check_tab_closable(reg, "work-1", 999).is_err()
+
+    // active=true with keep_visible=false verifies keep_visible is NOT overwritten by active.
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 10,
+            profile_id: "work-1",
+            url: "https://work.example.com/inbox",
+            title: "Inbox",
+            active: true,
+            alias: "work-mail",
+            group: "work",
+            allowed_origins: ["https://work.example.com"],
+            read_only: false,
+            keep_visible: false,
+            keep_open: false,
+            now_ns: 1000,
+            client_pid: 4242,
+        },
+    )
+    match get_tab_record(reg, "work-1", 10) {
+        .Some(rec) => {
+            assert rec.active
+            assert !rec.keep_visible
+        }
+        .None => assert false,
+    }
+    assert is_owned(reg, "work-1", 10)
+    assert !is_owned(reg, "personal-1", 10)
+    assert tab_url(reg, "work-1", 10) == "https://work.example.com/inbox"
+    assert tab_url(reg, "personal-1", 10) == ""
+    assert check_tab_writable(reg, "work-1", 10).is_ok()
+    assert check_tab_closable(reg, "work-1", 10).is_ok()
+    assert is_url_allowed_for_tab(reg, "work-1", 10, "https://work.example.com/settings")
+    for blocked in [
+        "https://evil.example.com/",
+        "https://work.example.com.evil.com/",
+        "javascript:alert(1)",
+    ] {
+        assert !is_url_allowed_for_tab(reg, "work-1", 10, blocked)
+    }
+    assert !is_url_allowed_for_tab(reg, "work-1", 999, "https://work.example.com/")
+
+    // Unique match auto-routes without explicit profile.
+    for target in ["10", "work-mail"] {
+        match resolve_tab_target(reg, target, .None) {
+            .Ok(.Found { key }) => { assert key.profile_id == "work-1"; assert key.tab_id == 10 }
+            _ => assert false,
+        }
+    }
+
+    // Same numeric tab_id in another profile isolates state & policy and causes ambiguity without --browser.
+    // active=false with keep_visible=true verifies the opposite direction too.
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 10,
+            profile_id: "personal-1",
+            url: "https://personal.example.com",
+            title: "Personal",
+            active: false,
+            alias: "pers-home",
+            group: "personal",
+            allowed_origins: [],
+            read_only: true,
+            keep_visible: true,
+            keep_open: false,
+            now_ns: 1000,
+            client_pid: 4242,
+        },
+    )
+    match get_tab_record(reg, "personal-1", 10) {
+        .Some(rec) => {
+            assert !rec.active
+            assert rec.keep_visible
+        }
+        .None => assert false,
+    }
+    assert check_tab_writable(reg, "work-1", 10).is_ok()
+    assert check_tab_writable(reg, "personal-1", 10).is_err()
+    assert resolve_tab_target(reg, "10", .None).is_err()
+    match resolve_tab_target(reg, "10", .Some("personal-1")) {
+        .Ok(.Found { key }) => { assert key.profile_id == "personal-1"; assert key.tab_id == 10 }
+        _ => assert false,
+    }
+
+    // Popup inherits ownership and allowedOrigins strictly within same profile.
+    register_popup(mut reg, 11, 10, "work-1", "https://work.example.com/popup", 1000)
+    assert is_owned(reg, "work-1", 11)
+    assert !is_owned(reg, "personal-1", 11)
+    assert !is_url_allowed_for_tab(reg, "work-1", 11, "https://evil.example.com/")
+
+    // Idle TTL returns TabKey entries (skipping keep_open tab 12).
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 12,
+            profile_id: "work-1",
+            url: "https://docs.example.com",
+            title: "Docs",
+            active: false,
+            alias: "",
+            group: "",
+            allowed_origins: [],
+            read_only: true,
+            keep_visible: false,
+            keep_open: true,
+            now_ns: 1000,
+            client_pid: 4242,
+        },
+    )
+    let expired = collect_expired_tabs(reg, 10000000000, 5000)
+    assert expired.contains(TabKey { profile_id: "work-1", tab_id: 10 })
+    assert expired.contains(TabKey { profile_id: "personal-1", tab_id: 10 })
+    assert expired.contains(TabKey { profile_id: "work-1", tab_id: 11 })
+    assert !expired.contains(TabKey { profile_id: "work-1", tab_id: 12 })
+
+    // Reconnect reconciliation releases only the reconnected profile's tabs.
+    let dropped = release_profile_tabs(mut reg, "work-1")
+    assert dropped == 3
+    assert !is_owned(reg, "work-1", 10)
+    assert is_owned(reg, "personal-1", 10)
+
+    // User-lent tab is owned until released.
+    mark_lent(mut reg, 99, "personal-1", "https://example.com", "Shared", 5000)
+    assert is_owned(reg, "personal-1", 99)
+    assert check_tab_closable(reg, "personal-1", 99).is_err()
+    assert release_tab(mut reg, "personal-1", 99)
+    assert !is_owned(reg, "personal-1", 99)
+}
+
+test "read_sandboxed_upload loads allowed file and refuses escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-upload-test")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let fp = std.path.join(dir, "sample.txt")
+        let _ = try std.sys.Fs.write(fp, std.bytes.of_str("hello upload"))
+        match read_sandboxed_upload(fp, dir, [dir.clone()]) {
+            .Ok(f) => {
+                assert f.name == "sample.txt"
+                assert f.mime_type == "text/plain"
+                assert f.base64 == "aGVsbG8gdXBsb2Fk"
+            }
+            .Err(_) => assert false,
+        }
+        assert read_sandboxed_upload("/etc/hosts", dir, [dir.clone()]).is_err()
+        assert read_sandboxed_upload(dir, dir, [dir.clone()]).is_err()
+
+        let nonexist_root = std.path.join(dir, "missing-root")
+        assert resolve_sandboxed_path("sub/a.txt", nonexist_root, [nonexist_root.clone()]).is_ok()
+
+        let dangling = std.path.join(dir, "dangling.txt")
+        let _ = try std.sys.Fs.symlink("/tmp/nonexistent-sb-outside-target", dangling)
+        assert resolve_sandboxed_path(dangling, dir, [dir.clone()]).is_err()
+    }
+}
+
+test "token generation and constant-time comparison" {
+    provide { std.sys.Host } {
+        let t1 = generate_bearer_token()?
+        let t2 = generate_bearer_token()?
+        assert t1.len() == 64
+        assert t2.len() == 64
+        assert t1 != t2
+        assert constant_time_eq(t1, t1)
+        assert !constant_time_eq(t1, t2)
+        assert !constant_time_eq("abc", "abcd")
+    }
+}
+
+test "first-party HTTP/1.x head validation blocks malformed and smuggling requests" {
+    let cases: [(str, bool)] = [
+        ("GET /status HTTP/1.1\r\nHost: 127.0.0.1:19989", true),
+        ("POST /tools/call HTTP/1.0\r\nHost: localhost:19989\r\nContent-Length: 2", true),
+        ("", false),
+        ("GET /status", false),
+        ("GET /status HTTP/2.0\r\nHost: localhost", false),
+        ("BAD METHOD /status HTTP/1.1\r\nHost: localhost", false),
+        ("GET /a\tb HTTP/1.1\r\nHost: localhost", false),
+        ("GET /status HTTP/1.1\r\nNoColonHeader", false),
+        ("GET /status HTTP/1.1\r\nBad Header: x", false),
+        ("GET /status HTTP/1.1\r\nX-Evil: a\nb", false),
+        ("POST /tools/call HTTP/1.1\r\nTransfer-Encoding: chunked", false),
+        ("POST /tools/call HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2", false),
+        ("POST /tools/call HTTP/1.1\r\nContent-Length: nope", false),
+        ("POST /tools/call HTTP/1.1\r\nContent-Length: +5", false),
+        ("POST /tools/call HTTP/1.1\r\nContent-Length: 1_0", false),
+        ("GET /status HTTP/1.1\r\nHost: evil\r\nHost: 127.0.0.1:19989", false),
+        ("GET /status HTTP/1.1\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Site: none", false),
+        ("GET /status HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b", false),
+        ("GET /status HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Type: application/json", false),
+        ("GET /status HTTP/1.1\r\nHost: 127.0.0.1:19989\r\n continued", false),
+    ]
+    for (head, should_ok) in cases {
+        assert validate_http_head(head).is_ok() == should_ok
+    }
+}
+
+test "network tuple/redirectOf redaction, tabs normalization, labels attach, and overlay parsing" {
+    let raw_net = r#"{"entries":[{"url":"https://example.com/api?token=secret123","redirectOf":"https://redir.example.com/?api_key=rk99","method":"GET","status":200,"resourceType":"fetch","requestHeaders":[["Authorization","Bearer tuple-secret"],["X-Note","Bearer inline-tok"]],"headers":{"Authorization":"Bearer abc","content-type":"application/json"}},{"url":"https://other.com/img.png","method":"POST","status":404,"resourceType":"image","headers":{"x-api-key":"k999"}}]}"#
+    let fc = std.json.Cursor.new(std.bytes.of_str(r#"{"method":"GET","statusMin":200,"statusMax":299}"#))
+    let filtered = redact_and_filter_network_json(raw_net, fc)
+    for leaked in ["secret123", "rk99", "tuple-secret", "inline-tok", "Bearer abc", "other.com"] {
+        assert !filtered.contains(leaked)
+    }
+    assert filtered.contains("content-type")
+    assert filtered.contains(r#""redirectOf""#)
+
+    let reg = new_tab_registry()
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 10,
+            profile_id: "work-1",
+            url: "https://example.com",
+            title: "Ex",
+            active: true,
+            alias: "main-tab",
+            group: "work",
+            allowed_origins: ["https://example.com"],
+            read_only: true,
+            keep_visible: false,
+            keep_open: false,
+            now_ns: 1000,
+            client_pid: 123,
+        },
+    )
+    let norm = normalize_tabs_list_json(r#"[{"id":10,"url":"https://example.com"}]"#, reg, "work-1")
+    assert norm.starts_with(r#"{"tabs":["#)
+    for needle in [r#""tab":10"#, r#""readOnly":true"#, r#""group":"work""#, r#""alias":"main-tab""#] {
+        assert norm.contains(needle)
+    }
+
+    assert unwrap_labels_json(r#"{"labels":[{"id":"e1"}]}"#) == r#"[{"id":"e1"}]"#
+    assert unwrap_labels_json(r#"[{"id":"e2"}]"#) == r#"[{"id":"e2"}]"#
+    assert sb.core.json_set_object_key("{}", "labels", "[1]") == r#"{"labels":[1]}"#
+    assert unwrap_json_scalar_string(r#""pending""#) == "pending"
+    assert unwrap_json_scalar_string(r#""continue""#) == "continue"
+}
+
+test "check_bearer_auth handles multi-byte UTF-8 safely without panicking" {
+    let tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let cases: [(str, str, bool)] = [
+        ("Bearer ${tok}", tok.clone(), true),
+        ("bearer ${tok}", tok.clone(), true),
+        ("  BEARER   ${tok}  ", tok.clone(), true),
+        ("AAAAAAé", tok.clone(), false),
+        ("Beareré${tok}", tok.clone(), false),
+        ("ééééééé", tok.clone(), false),
+        ("Basic ${tok}", tok.clone(), false),
+        ("", tok.clone(), false),
+        ("Bearer ${tok}", "", false),
+    ]
+    for (header, expected, want) in cases {
+        assert check_bearer_auth(header, expected) == want
+    }
+}
+
+test "network filter-after-redact blocks secret oracle probes and redacts Location/Referer" {
+    let raw_net = r#"{"entries":[{"url":"https://example.com/api?token=secret999","method":"GET","status":200,"headers":{"Location":"https://oauth.example.com/cb?code=oauthcode123&token=t456","Referer":"https://app.example.com/reset?api_key=refkey789","content-type":"application/json"}}]}"#
+    let probe_secret = std.json.Cursor.new(std.bytes.of_str(r#"{"urlContains":"secret999"}"#))
+    let probe_out = redact_and_filter_network_json(raw_net, probe_secret)
+    assert probe_out.contains(r#""entries":[]"#)
+    assert !probe_out.contains("secret999")
+
+    let match_ok = std.json.Cursor.new(std.bytes.of_str(r#"{"urlContains":"example.com/api"}"#))
+    let ok_out = redact_and_filter_network_json(raw_net, match_ok)
+    for leaked in ["secret999", "oauthcode123", "t456", "refkey789"] {
+        assert !ok_out.contains(leaked)
+    }
+    for kept in ["oauth.example.com/cb", "app.example.com/reset", "content-type"] {
+        assert ok_out.contains(kept)
+    }
+}
+
+test "upload hardening rejects traversal, nested symlink escape, and oversized files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-upload-hard")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "root")
+        let sub = std.path.join(root, "sub")
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        let _ = try std.sys.Fs.make_dir_all(sub)
+        let _ = try std.sys.Fs.write(outside, std.bytes.of_str("top secret"))
+
+        // '..' traversal rejected.
+        assert resolve_sandboxed_path("../outside.txt", root, [root.clone()]).is_err()
+        assert resolve_sandboxed_path("sub/../../outside.txt", root, [root.clone()]).is_err()
+
+        // Nested symlink pointing outside root rejected.
+        let nested_link = std.path.join(sub, "escape.txt")
+        let _ = try std.sys.Fs.symlink(outside, nested_link)
+        assert resolve_sandboxed_path(nested_link, root, [root.clone()]).is_err()
+
+        // Nested regular file inside root succeeds, and capped reader rejects files over cap.
+        let ok_file = std.path.join(sub, "data.txt")
+        let _ = try std.sys.Fs.write(ok_file, std.bytes.of_str("0123456789abcdef"))
+        assert read_regular_file_capped(ok_file, "data.txt", 16).is_ok()
+        match read_regular_file_capped(ok_file, "data.txt", 15) {
+            .Err(msg) => assert msg.contains("exceeds"),
+            .Ok(_) => assert false,
+        }
+
+        // Base64 cap invariants.
+        assert MAX_UPLOAD_FILE_B64_BYTES > MAX_UPLOAD_RAW_BYTES
+        assert MAX_UPLOAD_TOTAL_B64_BYTES >= MAX_UPLOAD_FILE_B64_BYTES
+    }
+}
+
+test "upload single-string and array files helpers parse id fallback cleanly" {
+    let c_id = std.json.Cursor.new(std.bytes.of_str(r#"{"id":42,"url":"https://example.com"}"#))
+    assert extract_tab_arg_raw(c_id).is_none()
+    assert extract_id_arg_raw(c_id) == .Some("42")
+    let c_str_id = std.json.Cursor.new(std.bytes.of_str(r#"{"id":"my-alias"}"#))
+    assert extract_id_arg_raw(c_str_id) == .Some("my-alias")
+    let c_tab = std.json.Cursor.new(std.bytes.of_str(r#"{"tab":9,"id":"ignored"}"#))
+    assert extract_tab_arg_raw(c_tab) == .Some("9")
+}
+
+test "nav_rpc_timeout_ms scales with timeoutMs and clamps to max plus slack" {
+    let cases: [(str, u64, u64)] = [
+        ("{}", 15000, 15000),
+        ("{}", 30000, 30000),
+        (r#"{"timeoutMs":60000}"#, 15000, 65000),
+        (r#"{"timeoutMs":60000}"#, 30000, 65000),
+        (r#"{"timeoutMs":999999999}"#, 30000, MAX_WAIT_FOR_TIMEOUT_MS + 5000),
+    ]
+    for (json, default_ms, want) in cases {
+        assert nav_rpc_timeout_ms(std.json.Cursor.new(std.bytes.of_str(json)), default_ms) == want
+    }
+}
+
+test "ingest_hub_events ignores subframe nav events when updating TabRecord url" {
+    provide { std.sys.Host } {
+        let state = new_relay_state(19989, "/tmp/sb-test.sock")
+        let _ = state.hub.register_hello(
+            sb.transport.HelloInfo {
+                profile_id: "work-1",
+                profile_name: "Work",
+                browser: "Safari",
+                browser_version: "18.2",
+                capabilities: ["evalMain"],
+                helpers_version: "v1",
+            },
+            1000,
+        )
+        // Drain the initial connect event before registering the tab.
+        let _ = state.hub.drain_reconnected_profiles()
+        register_opened_tab(
+            mut state.registry,
+            RegisterTabOptions {
+                tab_id: 10,
+                profile_id: "work-1",
+                url: "https://work.example.com/home",
+                title: "Work Home",
+                active: true,
+                alias: "",
+                group: "",
+                allowed_origins: ["https://work.example.com"],
+                read_only: false,
+                keep_visible: false,
+                keep_open: false,
+                now_ns: 1000,
+                client_pid: 1,
+            },
+        )
+        assert state.hub.record_event("work-1", 1, "nav.completed", r#"{"tabId":10,"frameId":1,"url":"https://ads.evil.example/frame","title":"Ad Frame"}"#, 1010)
+        assert state.hub.record_event("work-1", 2, "nav.urlChanged", r#"{"tabId":10,"frameId":2,"url":"https://tracker.evil.example/"}"#, 1020)
+        ingest_hub_events(mut state)
+        assert tab_url(state.registry, "work-1", 10) == "https://work.example.com/home"
+
+        assert state.hub.record_event("work-1", 3, "nav.completed", r#"{"tabId":10,"frameId":0,"url":"https://work.example.com/next","title":"Next"}"#, 1030)
+        ingest_hub_events(mut state)
+        assert tab_url(state.registry, "work-1", 10) == "https://work.example.com/next"
+    }
+}
+
+test "resolve_app_group_socket_override validates group id and checks container dir" {
+    provide { std.sys.Host } {
+        // Use /tmp and a short group id so the Unix socket path stays under macOS's 104-byte sun_path limit.
+        let tmp = std.r#test.TempDir.new_in("/tmp", "sb")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let group_id = "TEAM.sb"
+        for invalid in ["", ".", "../escape", "a/b", "a\\b", "foo bar", " leading"] {
+            assert (try resolve_app_group_socket_override(home, invalid)).is_err()
+        }
+
+        // Missing container directory returns None.
+        assert resolve_app_group_socket_override(home, group_id)?.is_none()
+
+        // Existing container directory returns Some("<dir>/s.sock") even if s.sock doesn't exist yet.
+        let group_dir = std.path.join(home, "Library/Group Containers/${group_id}")
+        let _ = try std.sys.Fs.make_dir_all(group_dir)
+        assert resolve_app_group_socket_override(home, group_id)? == .Some(std.path.join(group_dir, "s.sock"))
+    }
+}
+
+test "overlay terminal outcomes, refused cleanup guard, and numeric id helper" {
+    assert overlay_scalar_outcome("continue") == .Some("continue")
+    assert overlay_scalar_outcome("cancel") == .Some("cancel")
+    assert overlay_scalar_outcome("timeout") == .Some("timeout")
+    assert overlay_scalar_outcome("pending").is_none()
+    assert overlay_scalar_outcome("other").is_none()
+
+    assert should_skip_overlay_cleanup(.Some(sb.core.DriverError.Refused { message: "denied" }))
+    assert !should_skip_overlay_cleanup(.Some(sb.core.DriverError.Timeout { message: "late" }))
+    assert !should_skip_overlay_cleanup(.None)
+
+    assert is_i64_str("999")
+    assert is_i64_str("42")
+    assert !is_i64_str("my-alias")
+    assert !is_i64_str("")
+
+    let top_frame_cases: [(str, bool)] = [
+        (r#"{"tabId":10}"#, true),
+        (r#"{"url":"https://example.com"}"#, true),
+        (r#"{"tabId":10,"frameId":0}"#, true),
+        (r#"{"frameId":0,"url":"https://example.com"}"#, true),
+        (r#"{"tabId":10,"frameId":1}"#, false),
+        (r#"{"tabId":10,"frameId":"1"}"#, false),
+        (r#"{"tabId":10,"frameId":"0"}"#, false),
+        (r#"{"tabId":10,"frameId":null}"#, false),
+        (r#"{"tabId":10,"frameId":true}"#, false),
+        (r#"{"tabId":10,"frameId":1.5}"#, false),
+        (r#"{"tabId":10,"frameId":{}}"#, false),
+        (r#"{"tabId":10,"frameId":[]}"#, false),
+        (r#"{"frameId":0,"frameId":1}"#, false),
+        (r#"{"frameId":0,"frameId":0}"#, false),
+        ("", false),
+        ("null", false),
+        ("[]", false),
+        (r#"{"bad\uZZZZ":1}"#, false),
+    ]
+    for (payload, want) in top_frame_cases {
+        assert is_top_frame_event(std.json.Cursor.new(std.bytes.of_str(payload))) == want
+    }
+
+    let frame_arg_cases: [(str, bool)] = [
+        ("{}", true),
+        (r#"{"frame":0}"#, true),
+        (r#"{"frame":2}"#, true),
+        (r#"{"frame":"1"}"#, false),
+        (r#"{"frame":-1}"#, false),
+        (r#"{"frame":1.5}"#, false),
+        (r#"{"frame":true}"#, false),
+        (r#"{"frame":null}"#, false),
+        (r#"{"frame":0,"frame":1}"#, false),
+        (r#"{"frame":{}}"#, false),
+        (r#"{"frame":[]}"#, false),
+    ]
+    for (payload, should_ok) in frame_arg_cases {
+        assert validate_frame_arg(std.json.Cursor.new(std.bytes.of_str(payload))).is_ok() == should_ok
+    }
+
+    assert MAX_OVERLAY_REINSTALL_FAILURES == 3
+    assert raw_object_field_opt(r#"{"value":null}"#, "value") == .Some("null")
+    assert raw_object_field_opt(r#"{"value":"a","value":"b"}"#, "value").is_none()
+    assert raw_object_field_opt(r#"{"value":1, BAD}"#, "value").is_none()
+    assert raw_object_field_opt(r#"{"value":1} trailing"#, "value").is_none()
+    assert extract_result_value_raw(r#"{"ok":true,"result":{"value":null}}"#) == "null"
+    assert extract_result_value_raw(r#"{"ok":true,"result":{"value":"pending"}}"#) == r#""pending""#
+    assert extract_result_value_raw(r#"{"value":null}"#) == "null"
+    assert sb.core.is_allowed_url("about:blank", [])
+    assert !sb.core.is_allowed_url("https:foo", [])
+
+    assert is_fatal_overlay_err(sb.core.DriverError.Refused { message: "denied" })
+    assert is_fatal_overlay_err(sb.core.DriverError.Closed { message: "gone" })
+    assert !is_fatal_overlay_err(sb.core.DriverError.Timeout { message: "slow" })
+}
+
+test "golden JSON wire output for settings, tabs, profiles, status, catalog, and overlay" {
+    // Settings
+    let s = default_settings("/files")
+    assert settings_to_json(s) == r#"{"allowVisibleCapture":false,"idleTabTtlMs":1800000,"fileDir":"/files","fileRoots":["/files"]}"#
+    assert apply_setting(mut s, "allowVisibleCapture", "true").is_ok()
+    assert apply_setting(mut s, "idleTabTtlMs", "60000").is_ok()
+    assert settings_to_json(s) == r#"{"allowVisibleCapture":true,"idleTabTtlMs":60000,"fileDir":"/files","fileRoots":["/files"]}"#
+
+    // Tabs (with and without optional alias/group/opener)
+    let reg = new_tab_registry()
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 10,
+            profile_id: "work-1",
+            url: "https://work.example.com/inbox",
+            title: "Inbox",
+            active: true,
+            alias: "work-mail",
+            group: "work",
+            allowed_origins: ["https://work.example.com"],
+            read_only: false,
+            keep_visible: false,
+            keep_open: false,
+            now_ns: 1000,
+            client_pid: 4242,
+        },
+    )
+    register_popup(mut reg, 11, 10, "work-1", "https://work.example.com/popup", 1000)
+    register_opened_tab(
+        mut reg,
+        RegisterTabOptions {
+            tab_id: 12,
+            profile_id: "work-1",
+            url: "https://docs.example.com",
+            title: "Docs",
+            active: false,
+            alias: "",
+            group: "",
+            allowed_origins: [],
+            read_only: true,
+            keep_visible: false,
+            keep_open: true,
+            now_ns: 1000,
+            client_pid: 4242,
+        },
+    )
+    assert tabs_to_json(reg, "work-1") == r#"{"tabs":[{"tab":10,"profileId":"work-1","url":"https://work.example.com/inbox","title":"Inbox","active":true,"owned":true,"lent":false,"readOnly":false,"alias":"work-mail","group":"work","allowedOrigins":["https://work.example.com"]},{"tab":11,"profileId":"work-1","url":"https://work.example.com/popup","title":"","active":false,"owned":true,"lent":false,"readOnly":false,"group":"work","opener":10,"allowedOrigins":["https://work.example.com"]},{"tab":12,"profileId":"work-1","url":"https://docs.example.com","title":"Docs","active":false,"owned":true,"lent":false,"readOnly":true,"allowedOrigins":[]}]}"#
+    assert tabs_to_json(reg, "other") == r#"{"tabs":[]}"#
+
+    // Profiles and status key order
+    provide { std.sys.Host } {
+        let state = new_relay_state(19989, "/tmp/sb-golden.sock")
+        state.settings = default_settings("/files")
+        let _ = state.hub.register_hello(
+            sb.transport.HelloInfo {
+                profile_id: "work-1",
+                profile_name: "Work",
+                browser: "Safari",
+                browser_version: "18.2",
+                capabilities: ["evalMain"],
+                helpers_version: "v1",
+            },
+            1000,
+        )
+        assert profiles_json(state) == r#"{"profiles":[{"profileId":"work-1","profileName":"Work","browser":"Safari","browserVersion":"18.2","helpersVersion":"v1","connected":true,"capabilities":["evalMain"]}]}"#
+        let sj = status_json(state)
+        assert sj.starts_with(r#"{"ok":true,"version":"0.1.0","browser":"Safari","port":19989,"socket":"/tmp/sb-golden.sock","connectedProfiles":1,"uptimeMs":"#)
+        assert sj.contains(r#","settings":{"allowVisibleCapture":false,"idleTabTtlMs":1800000,"fileDir":"/files","fileRoots":["/files"]},"tabs":{"tabs":[]},"profiles":{"profiles":[{"profileId":"work-1""#)
+    }
+
+    // Tools catalog key order
+    let cat = tools_catalog_json()
+    assert cat.starts_with(r#"{"tools":[{"name":""#)
+    assert cat.contains(r#"","description":""#)
+    assert cat.contains(r#"","inputSchema":{"#)
+    assert cat.contains(r#"},"supported":"#)
+
+    // Overlay RPC params & demonstrate result
+    assert build_overlay_packaged_params(7, "handoff-install", r#"["oid","msg",123]"#, false)
+        == r#"{"action":"packaged","script":"handoff-install","tabId":7,"awaitPromise":false,"args":["oid","msg",123]}"#
+    assert build_demonstrate_result_json("continue", [r#"{"kind":"click"}"#, "2"])
+        == r#"{"ok":true,"outcome":"continue","steps":[{"kind":"click"},2]}"#
+    assert build_demonstrate_result_json("timeout", [])
+        == r#"{"ok":true,"outcome":"timeout","steps":[]}"#
+}
+
+test "apply_settings_json validates object syntax, rejects unknown keys/bad types, and applies atomically" {
+    let s = default_settings("/files")
+    assert apply_settings_json(mut s, r#"{"allowVisibleCapture":true,"idleTabTtlMs":45000}"#).is_ok()
+    assert s.allow_visible_capture && s.idle_tab_ttl_ms == 45000
+
+    assert apply_settings_json(mut s, "{}").is_ok()
+    assert s.allow_visible_capture && s.idle_tab_ttl_ms == 45000
+
+    // Partial invalid payload must NOT mutate settings (atomic)
+    assert apply_settings_json(mut s, r#"{"allowVisibleCapture":false,"unknownKey":1}"#).is_err()
+    assert s.allow_visible_capture
+
+    let bad_payloads: Vec<str> = [
+        "",
+        "[]",
+        "null",
+        "123",
+        "{not json",
+        "{} trailing",
+        r#"{"unknown":true}"#,
+        r#"{"allowVisibleCapture":"true"}"#,
+        r#"{"allowVisibleCapture":1}"#,
+        r#"{"idleTabTtlMs":"60000"}"#,
+        r#"{"idleTabTtlMs":-1}"#,
+        r#"{"idleTabTtlMs":true}"#,
+        r#"{"allowVisibleCapture":true,"allowVisibleCapture":false}"#,
+    ]
+    for bad in bad_payloads.view_of() {
+        assert apply_settings_json(mut s, bad).is_err()
+    }
+    assert s.allow_visible_capture && s.idle_tab_ttl_ms == 45000
+}
+
+test "DiffMetricsJson encodes negative length_delta, error URLs are redacted, and write_token_file is atomic" {
+    let m = sb.core.diff_screenshots_base64("YWJjZGVm", "YWJj", 0.0)?
+    let dj = std.json.encode(DiffMetricsJson {
+        identical: m.identical,
+        before_bytes: m.before_bytes,
+        after_bytes: m.after_bytes,
+        changed_bytes: m.changed_bytes,
+        length_delta: m.length_delta,
+        diff_ratio: m.diff_ratio,
+        exceeds_threshold: m.exceeds_threshold,
+    })
+    assert dj.contains(r#""lengthDelta":-3"#)
+
+    let raw_err_net = r#"{"entries":[{"url":"https://api.example.com/v1?x-goog-signature=sig1&my_credential=cred2","method":"GET","status":500,"error":"GET https://alice:hunter2@api.example.com/cb?token=errtok3&x-amz-signature=errsig4 (Authorization: Bearer errbear5) failed"}]}"#
+    let red = redact_and_filter_network_json(raw_err_net, std.json.Cursor.new(std.bytes.of_str("{}")))
+    for leaked in ["sig1", "cred2", "hunter2", "errtok3", "errsig4", "errbear5"] {
+        assert !red.contains(leaked)
+    }
+    assert red.contains("[REDACTED]")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-tok-atomic")?
+        defer tmp.close_quiet()
+        let tok_path = std.path.join(tmp.path(), "relay.token")
+        let tmp_sib = "${tok_path}.tmp.${std.text.show(std.sys.Process.pid())}"
+
+        assert write_token_file(tok_path, "first-token").is_ok()
+        let st1 = std.sys.Fs.stat(tok_path)?
+        assert (st1.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(tok_path)? == "first-token"
+        assert !(std.sys.Fs.exists(tmp_sib) ?? true)
+
+        // Atomic overwrite preserves 0600 permissions and leaves no temp file
+        assert write_token_file(tok_path, "second-token").is_ok()
+        let st2 = std.sys.Fs.stat(tok_path)?
+        assert (st2.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(tok_path)? == "second-token"
+        assert !(std.sys.Fs.exists(tmp_sib) ?? true)
+    }
+}
+
+test "loopback_request_with_token_timeout bounds stalled local listeners" {
+    provide { std.sys.Host } {
+        let listen_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f000001 },
+            port: 0,
+        }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let res = loopback_request_with_token_timeout(port, "GET", "/version", "", .None, 80)
+        match res {
+            .Err(msg) => assert msg.contains("timed out"),
+            .Ok(_) => assert false,
+        }
+    }
+}

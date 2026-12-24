@@ -1,0 +1,9 @@
+#include "Base.xcconfig"
+
+PRODUCT_NAME = SafariBrowseExtension
+PRODUCT_BUNDLE_IDENTIFIER = $(SAFARI_BROWSE_BUNDLE_ID).extension
+INFOPLIST_FILE = SafariBrowseExtension/Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = Safari Browse
+SKIP_INSTALL = YES
+ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = NO
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks

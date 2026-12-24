@@ -1,0 +1,112 @@
+namespace sb.relay;
+
+fn sweep_stale_state(mut rs: Server, t_ms: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if t_ms < rs.state.last_sweep_ms || (t_ms - rs.state.last_sweep_ms) < 1000 {
+        return
+    }
+    rs.state.last_sweep_ms = t_ms
+    let _ = rs.state.hub.prune_stale_profiles(t_ms, 45000)
+    let expired = collect_expired_tabs(rs.state.registry, std.sys.Clock.now(), rs.state.settings.idle_tab_ttl_ms)
+    let i: u64 = 0
+    while i < expired.len() {
+        let key = expired[i].clone()
+        if !key.profile_id.is_empty() {
+            let _ = live_rpc(mut rs, key.profile_id, "tabs.close", "{\"tabId\":${std.text.show(key.tab_id)}}", 2000)
+        }
+        let _ = release_tab(mut rs.state.registry, key.profile_id, key.tab_id)
+        i = i + 1
+    }
+}
+
+/// Starts the resident relay daemon listening on Unix socket + loopback HTTP port.
+pub fn run_serve(port: u16, socket_path: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    std.sys.Process.ignore_sigpipe()
+    let srv = try {
+        sb.transport.UnixServer.bind(socket_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("safari-browse serve: ${e.message()}")
+            return 1
+        }
+    }
+    let listen_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f000001 },
+        port: port,
+    }
+    let http_fd = try {
+        std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        std.sys.IoError { .. } => {
+            srv.close()
+            std.sys.Stdio.eprintln("safari-browse serve: failed to bind 127.0.0.1:${std.text.show(port)}")
+            return 1
+        }
+    }
+    if !set_socket_nonblocking(http_fd, true) {
+        std.sys.Net.close_quiet(move http_fd)
+        srv.close()
+        std.sys.Stdio.eprintln("safari-browse serve: failed to set HTTP listener non-blocking")
+        return 1
+    }
+    let state = new_relay_state(port, socket_path)
+
+    // Load explicit SAFARI_BROWSE_TOKEN override, else generate a fresh 256-bit random token per boot.
+    let token = match std.sys.Env.var_non_empty("SAFARI_BROWSE_TOKEN") {
+        .Some(ov) => ov.trim(),
+        .None => {
+            try {
+                generate_bearer_token()?
+            } catch {
+                std.os.Errno { .. } => {
+                    std.sys.Net.close_quiet(move http_fd)
+                    srv.close()
+                    std.sys.Stdio.eprintln("safari-browse serve: failed to generate random bearer token")
+                    return 1
+                }
+            }
+        }
+    }
+    let token_path = resolve_token_path()
+    if write_token_file(token_path, token) is .Err(msg) {
+        std.sys.Net.close_quiet(move http_fd)
+        srv.close()
+        std.sys.Stdio.eprintln("safari-browse serve: ${msg}")
+        return 1
+    }
+    state.auth_token = token
+    state.token_path = token_path.clone()
+    let rs = Server { state: state, srv: srv }
+    std.sys.Stdio.eprintln("safari-browse relay listening on http://127.0.0.1:${std.text.show(port)} and unix://${socket_path}")
+
+    while !rs.state.shutdown {
+        let t = now_ms()
+        let did_unix = rs.srv.accept_one(mut rs.state.hub, t)
+        let _ = rs.srv.flush_waiters(mut rs.state.hub, t)
+        ingest_hub_events(mut rs.state)
+        sweep_stale_state(mut rs, t)
+
+        let did_http = false
+        let conn_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(http_fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move conn_opt {
+            .Some(conn) => {
+                did_http = true
+                handle_http_conn(mut rs, move conn)
+            }
+            .None => (),
+        }
+
+        if !did_unix && !did_http {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+
+    let Server { state: end_state, srv: end_srv } = move rs
+    unlink_token_file(end_state.token_path)
+    std.sys.Net.close_quiet(move http_fd)
+    end_srv.close()
+    0
+}

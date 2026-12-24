@@ -1,0 +1,324 @@
+namespace sb.relay;
+
+fn redact_headers_obj_json(obj_raw: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(obj_raw))
+    sb.core.rewrite_object(c, { fkey, val =>
+        if sb.core.is_sensitive_header(fkey) {
+            sb.core.json_quote(sb.core.REDACTED)
+        } else if (try val.as_str()) is .Ok(s) {
+            sb.core.json_quote(sb.core.redact_header_value(fkey, s))
+        } else {
+            sb.core.raw_str(val, "\"\"")
+        }
+    })
+}
+
+fn redact_headers_array_json(arr_raw: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(arr_raw))
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let emitted: u64 = 0
+    while (c.next_elem() ?? .None) is .Some(el) {
+        let eraw = sb.core.raw_str(el, "").trim()
+        if !eraw.starts_with("[") { continue }
+        if emitted > 0 { b.push_byte(44) }
+        emitted = emitted + 1
+        let tc = std.json.Cursor.new(std.bytes.of_str(eraw))
+        let name = match tc.next_elem() ?? .None {
+            .Some(n_el) => n_el.as_str() ?? "",
+            .None => "",
+        }
+        let val = match tc.next_elem() ?? .None {
+            .Some(v_el) => v_el.as_str() ?? "",
+            .None => "",
+        }
+        let redacted = sb.core.redact_header_value(name, val)
+        b.push_byte(91)
+        std.json.push_str(mut b, name)
+        b.push_byte(44)
+        std.json.push_str(mut b, redacted)
+        b.push_byte(93)
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn redact_headers_value_json(hcur: std.json.Cursor) -> str {
+    let raw = sb.core.raw_str(hcur, "{}")
+    let t = raw.trim()
+    if t.starts_with("[") {
+        redact_headers_array_json(t)
+    } else if t.starts_with("{") {
+        redact_headers_obj_json(t)
+    } else {
+        raw
+    }
+}
+
+fn is_header_field(key: str) -> bool {
+    key == "headers" || key == "requestHeaders" || key == "responseHeaders"
+}
+
+fn is_url_delim(c: u8) -> bool {
+    c <= 32 || c == 34 || c == 39 || c == 41 || c == 44 || c == 62 || c == 93 || c == 125
+}
+
+fn find_next_http_url(lower: str, from: u64) -> Option<u64> {
+    if from >= lower.len() { return .None }
+    let rest = lower[from..lower.len()]
+    let h_http = sb.core.find_opt(rest, "http://")
+    let h_https = sb.core.find_opt(rest, "https://")
+    match (h_http, h_https) {
+        (.Some(a), .Some(b)) => .Some(from + if a <= b { a } else { b }),
+        (.Some(a), .None) => .Some(from + a),
+        (.None, .Some(b)) => .Some(from + b),
+        (.None, .None) => .None,
+    }
+}
+
+fn redact_embedded_urls(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    let changed = false
+    while pos < text.len() {
+        match find_next_http_url(lower, pos) {
+            .None => {
+                out.push_str(text[pos..text.len()])
+                break
+            }
+            .Some(start) => {
+                changed = true
+                out.push_str(text[pos..start])
+                let end = start
+                while end < text.len() && !is_url_delim(text.byte(end)) {
+                    end = end + 1
+                }
+                out.push_str(sb.core.redact_url_secrets(text[start..end].clone()))
+                pos = end
+            }
+        }
+    }
+    if !changed { return text.clone() }
+    out.to_str() ?? text.clone()
+}
+
+fn redact_error_secrets(text: str) -> str {
+    sb.core.redact_text_secrets(redact_embedded_urls(text))
+}
+
+fn redact_single_network_entry(el_raw: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(el_raw))
+    sb.core.rewrite_object(c, { fkey, val =>
+        if fkey == "url" || fkey == "redirectOf" {
+            if (try val.as_str()) is .Ok(u) {
+                sb.core.json_quote(sb.core.redact_url_secrets(u))
+            } else {
+                sb.core.raw_str(val, "null")
+            }
+        } else if is_header_field(fkey) {
+            redact_headers_value_json(val)
+        } else if fkey == "error" {
+            if (try val.as_str()) is .Ok(s) {
+                sb.core.json_quote(redact_error_secrets(s))
+            } else {
+                sb.core.raw_str(val, "null")
+            }
+        } else if fkey == "postData" || fkey == "requestBody" {
+            if (try val.as_str()) is .Ok(s) {
+                sb.core.json_quote(sb.core.redact_text_secrets(s))
+            } else {
+                sb.core.raw_str(val, "null")
+            }
+        } else {
+            sb.core.raw_str(val, "null")
+        }
+    })
+}
+
+struct NetworkFilter {
+    url_contains: str,
+    method: str,
+    resource_type: str,
+    status_min: Option<i64>,
+    status_max: Option<i64>,
+    max_events: Option<u64>,
+}
+
+fn parse_network_filter(args_cursor: std.json.Cursor) -> NetworkFilter {
+    NetworkFilter {
+        url_contains: sb.core.str_or(args_cursor, "urlContains", ""),
+        method: sb.core.str_or(args_cursor, "method", ""),
+        resource_type: sb.core.str_or(args_cursor, "resourceType", ""),
+        status_min: sb.core.opt_i64(args_cursor, "statusMin"),
+        status_max: sb.core.opt_i64(args_cursor, "statusMax"),
+        max_events: sb.core.opt_u64(args_cursor, "maxEvents"),
+    }
+}
+
+fn entry_matches_filters(el_raw: str, filter: NetworkFilter) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(el_raw))
+    if !filter.url_contains.is_empty() {
+        let u = sb.core.str_or(c, "url", "")
+        if !std.text.ascii_lower_str(u).contains(std.text.ascii_lower_str(filter.url_contains)) {
+            return false
+        }
+    }
+    if !filter.method.is_empty() {
+        let m = sb.core.str_or(c, "method", "")
+        if !std.text.eq_ignore_ascii_case(m, filter.method) {
+            return false
+        }
+    }
+    if !filter.resource_type.is_empty() {
+        let rt = sb.core.str_or(c, "resourceType", "")
+        if !std.text.eq_ignore_ascii_case(rt, filter.resource_type) {
+            return false
+        }
+    }
+    if filter.status_min.is_some() || filter.status_max.is_some() {
+        let st = match sb.core.opt_i64(c, "status") {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if filter.status_min is .Some(smin) {
+            if st < smin { return false }
+        }
+        if filter.status_max is .Some(smax) {
+            if st > smax { return false }
+        }
+    }
+    true
+}
+
+fn filter_and_redact_entries_array(arr_raw: str, filter: NetworkFilter) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(arr_raw))
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91)
+    let emitted: u64 = 0
+    while (c.next_elem() ?? .None) is .Some(el) {
+        if filter.max_events is .Some(cap) {
+            if emitted >= cap { break }
+        }
+        let eraw = sb.core.raw_str(el, "")
+        if eraw.is_empty() { continue }
+        let redacted = redact_single_network_entry(eraw)
+        if !entry_matches_filters(redacted, filter) {
+            continue
+        }
+        if emitted > 0 { out.push_byte(44) }
+        emitted = emitted + 1
+        out.push_str(redacted)
+    }
+    out.push_byte(93)
+    out.to_str() ?? "[]"
+}
+
+/// Redacts sensitive URLs/headers/`redirectOf` and applies filter options on a `tabs.captureNetwork` response.
+pub fn redact_and_filter_network_json(raw_json: str, args_cursor: std.json.Cursor) -> str {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") { return raw_json.clone() }
+    let filter = parse_network_filter(args_cursor)
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    sb.core.rewrite_object(c, { fkey, val =>
+        if fkey == "entries" {
+            let araw = sb.core.raw_str(val, "[]")
+            if araw.trim().starts_with("[") {
+                filter_and_redact_entries_array(araw, filter)
+            } else {
+                araw
+            }
+        } else {
+            sb.core.raw_str(val, "null")
+        }
+    })
+}
+
+fn extract_tabs_array_raw(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.starts_with("[") {
+        return trimmed.clone()
+    }
+    if trimmed.starts_with("{") {
+        let rc = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        if (rc.opt_field("tabs") ?? .None) is .Some(tc) {
+            return sb.core.raw_str(tc, "[]")
+        }
+    }
+    "[]"
+}
+
+fn enrich_single_tab_json(el_raw: str, reg: TabRegistry, profile_id: str) -> str {
+    let tid_opt = extract_tab_id_from_json(el_raw)
+    let rec_opt: Option<TabRecord> = match tid_opt {
+        .Some(tid) => get_tab_record(reg, profile_id, tid),
+        .None => .None,
+    }
+    let seen: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(el_raw))
+    let base = sb.core.rewrite_object(c, { fkey, val =>
+        seen.push(fkey.clone())
+        sb.core.raw_str(val, "null")
+    })
+    let b = std.bytes.Bytes.new()
+    let has_fields = base.len() > 2
+    if has_fields {
+        b.push_str(base[0..base.len() - 1])
+    } else {
+        b.push_byte(123)
+    }
+    let first = !has_fields
+    if !seen.contains("tab") {
+        if tid_opt is .Some(tid) { sb.core.push_kv_raw(mut b, first, "tab", std.text.show(tid)); first = false }
+    }
+    if !seen.contains("profileId") {
+        sb.core.push_kv_raw(mut b, first, "profileId", sb.core.json_quote(profile_id))
+        first = false
+    }
+    if rec_opt is .Some(rec) {
+        if !seen.contains("owned") { sb.core.push_kv_raw(mut b, first, "owned", if rec.agent_opened || rec.lent { "true" } else { "false" }); first = false }
+        if !seen.contains("lent") { sb.core.push_kv_raw(mut b, first, "lent", if rec.lent { "true" } else { "false" }); first = false }
+        if !seen.contains("readOnly") { sb.core.push_kv_raw(mut b, first, "readOnly", if rec.read_only { "true" } else { "false" }); first = false }
+        if !seen.contains("group") && !rec.group.is_empty() { sb.core.push_kv_raw(mut b, first, "group", sb.core.json_quote(rec.group)); first = false }
+        if !seen.contains("alias") && !rec.alias.is_empty() { sb.core.push_kv_raw(mut b, first, "alias", sb.core.json_quote(rec.alias)); first = false }
+        if !seen.contains("allowedOrigins") {
+            sb.core.push_kv_raw(mut b, first, "allowedOrigins", std.json.encode(rec.allowed_origins))
+        }
+    } else if !seen.contains("owned") {
+        sb.core.push_kv_raw(mut b, first, "owned", "false")
+    }
+    b.push_byte(125)
+    b.to_str() ?? el_raw.clone()
+}
+
+/// Normalizes Safari `tabs.list` response (raw array OR `{"tabs":[...]}`) into `{"tabs":[...]}`
+/// enriched with `TabRegistry` metadata keyed by `(profile_id, tab_id)`.
+pub fn normalize_tabs_list_json(raw_json: str, reg: TabRegistry, profile_id: str) -> str {
+    let arr_raw = extract_tabs_array_raw(raw_json)
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"tabs":["#)
+    let emitted: u64 = 0
+    if arr_raw.trim().starts_with("[") {
+        let ac = std.json.Cursor.new(std.bytes.of_str(arr_raw))
+        while (ac.next_elem() ?? .None) is .Some(el) {
+            let eraw = sb.core.raw_str(el, "")
+            if eraw.is_empty() { continue }
+            if emitted > 0 { out.push_byte(44) }
+            emitted = emitted + 1
+            out.push_str(enrich_single_tab_json(eraw, reg, profile_id))
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? r#"{"tabs":[]}"#
+}
+
+/// Unwraps the packaged `labels` helper's `{"labels":[...]}` envelope so `screenshot` does not double-nest it.
+pub fn unwrap_labels_json(raw_labels_value: str) -> str {
+    let trimmed = raw_labels_value.trim()
+    if !trimmed.starts_with("{") { return raw_labels_value.clone() }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    match c.opt_field("labels") ?? .None {
+        .Some(ic) => sb.core.raw_str(ic, raw_labels_value),
+        .None => raw_labels_value.clone(),
+    }
+}

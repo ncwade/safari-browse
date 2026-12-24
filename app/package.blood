@@ -1,0 +1,9 @@
+Package {
+    name: "safari_browse"
+    entry: "safari_browse.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "sb.core" }
+        Dep { name: "sb.relay", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

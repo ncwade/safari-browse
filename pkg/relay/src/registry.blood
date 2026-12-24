@@ -1,0 +1,415 @@
+namespace sb.relay;
+
+/// Composite registry key isolating identical Safari numeric tab IDs across profiles.
+@derive(std.Eq, std.Show)
+pub struct TabKey {
+    profile_id: str,
+    tab_id: i64,
+}
+
+/// Options for registering an agent-opened tab.
+pub struct RegisterTabOptions {
+    tab_id: i64,
+    profile_id: str,
+    url: str,
+    title: str,
+    active: bool,
+    alias: str,
+    group: str,
+    allowed_origins: Vec<str>,
+    read_only: bool,
+    keep_visible: bool,
+    keep_open: bool,
+    now_ns: u64,
+    client_pid: u32,
+}
+
+/// Metadata and policy state for a single managed Safari tab.
+pub struct TabRecord {
+    tab_id: i64,
+    alias: str,
+    profile_id: str,
+    opener: Option<i64>,
+    agent_opened: bool,
+    lent: bool,
+    group: str,
+    allowed_origins: Vec<str>,
+    read_only: bool,
+    keep_visible: bool,
+    keep_open: bool,
+    url: str,
+    title: str,
+    active: bool,
+    last_used_ns: u64,
+    client_pids: Vec<u32>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TabJson {
+    @std.Json(rename: "tab")
+    tab_id: i64,
+    profile_id: str,
+    url: str,
+    title: str,
+    active: bool,
+    owned: bool,
+    lent: bool,
+    read_only: bool,
+    @std.Json(omit_empty: true)
+    alias: str,
+    @std.Json(omit_empty: true)
+    group: str,
+    @std.Json(omit_empty: true)
+    opener: Option<i64>,
+    allowed_origins: Vec<str>,
+}
+
+@derive(std.Json)
+struct TabsListJson {
+    tabs: Vec<TabJson>,
+}
+
+/// Registry enforcing tab ownership, origin allowlists, read-only mode, idle TTL,
+/// and client PID tracking, keyed by `(profile_id, tab_id)`.
+pub struct TabRegistry {
+    tabs: Vec<TabRecord>,
+}
+
+pub fn new_tab_registry() -> TabRegistry {
+    TabRegistry { tabs: [] }
+}
+
+fn find_tab_index(reg: TabRegistry, profile_id: str, tab_id: i64) -> Option<u64> {
+    reg.tabs.find_index(|t| t.profile_id == profile_id && t.tab_id == tab_id)
+}
+
+/// Whether the relay owns/controls `(profile_id, tab_id)` (opened by agent, popup of owned tab, or user-lent).
+pub fn is_owned(reg: TabRegistry, profile_id: str, tab_id: i64) -> bool {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .None => false,
+        .Some(idx) => {
+            let t = reg.tabs[idx]
+            if t.agent_opened || t.lent { return true }
+            match t.opener {
+                .Some(op) => is_owned(reg, profile_id, op),
+                .None => false,
+            }
+        }
+    }
+}
+
+/// Returns the last known URL of `(profile_id, tab_id)`, or `""` if unregistered.
+pub fn tab_url(reg: TabRegistry, profile_id: str, tab_id: i64) -> str {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .Some(idx) => reg.tabs[idx].url.clone(),
+        .None => "",
+    }
+}
+
+/// Registers an agent-opened tab (or updates it if already present under `(profile_id, tab_id)`).
+pub fn register_opened_tab(mut reg: TabRegistry, options: RegisterTabOptions) {
+    match find_tab_index(reg, options.profile_id, options.tab_id) {
+        .Some(idx) => {
+            reg.tabs[idx].url = options.url.clone()
+            reg.tabs[idx].title = options.title.clone()
+            reg.tabs[idx].active = options.active
+            reg.tabs[idx].keep_visible = options.keep_visible
+            reg.tabs[idx].last_used_ns = options.now_ns
+            if !options.alias.is_empty() { reg.tabs[idx].alias = options.alias.clone() }
+            if options.client_pid > 0 && !reg.tabs[idx].client_pids.contains(options.client_pid) {
+                reg.tabs[idx].client_pids.push(options.client_pid)
+            }
+        }
+        .None => {
+            let pids: Vec<u32> = if options.client_pid > 0 { [options.client_pid] } else { [] }
+            reg.tabs.push(TabRecord {
+                tab_id: options.tab_id,
+                alias: options.alias.clone(),
+                profile_id: options.profile_id.clone(),
+                opener: .None,
+                agent_opened: true,
+                lent: false,
+                group: options.group.clone(),
+                allowed_origins: options.allowed_origins.clone(),
+                read_only: options.read_only,
+                keep_visible: options.keep_visible,
+                keep_open: options.keep_open,
+                url: options.url.clone(),
+                title: options.title.clone(),
+                active: options.active,
+                last_used_ns: options.now_ns,
+                client_pids: pids,
+            })
+        }
+    }
+}
+
+/// Registers a popup opened by an existing owned tab in the same `profile_id` (inherits policy options).
+pub fn register_popup(
+    mut reg: TabRegistry,
+    tab_id: i64,
+    opener_id: i64,
+    profile_id: str,
+    url: str,
+    now_ns: u64,
+) {
+    if find_tab_index(reg, profile_id, tab_id).is_some() { return }
+    match find_tab_index(reg, profile_id, opener_id) {
+        .None => {}
+        .Some(oidx) => {
+            let parent = reg.tabs[oidx].clone()
+            if !(parent.agent_opened || parent.lent) { return }
+            reg.tabs.push(TabRecord {
+                tab_id: tab_id,
+                alias: "",
+                profile_id: profile_id.clone(),
+                opener: .Some(opener_id),
+                agent_opened: parent.agent_opened,
+                lent: parent.lent,
+                group: parent.group.clone(),
+                allowed_origins: parent.allowed_origins.clone(),
+                read_only: parent.read_only,
+                keep_visible: parent.keep_visible,
+                keep_open: parent.keep_open,
+                url: url.clone(),
+                title: "",
+                active: false,
+                last_used_ns: now_ns,
+                client_pids: parent.client_pids.clone(),
+            })
+        }
+    }
+}
+
+/// Marks a tab as explicitly lent by the user.
+pub fn mark_lent(mut reg: TabRegistry, tab_id: i64, profile_id: str, url: str, title: str, now_ns: u64) {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .Some(idx) => {
+            reg.tabs[idx].lent = true
+            reg.tabs[idx].url = url.clone()
+            reg.tabs[idx].title = title.clone()
+            reg.tabs[idx].last_used_ns = now_ns
+        }
+        .None => {
+            reg.tabs.push(TabRecord {
+                tab_id: tab_id,
+                alias: "",
+                profile_id: profile_id.clone(),
+                opener: .None,
+                agent_opened: false,
+                lent: true,
+                group: "",
+                allowed_origins: [],
+                read_only: false,
+                keep_visible: false,
+                keep_open: false,
+                url: url.clone(),
+                title: title.clone(),
+                active: false,
+                last_used_ns: now_ns,
+                client_pids: [],
+            })
+        }
+    }
+}
+
+/// Releases control of `(profile_id, tab_id)` and drops it from tracking.
+pub fn release_tab(mut reg: TabRegistry, profile_id: str, tab_id: i64) -> bool {
+    let before = reg.tabs.len()
+    reg.tabs.retain(|t| !(t.profile_id == profile_id && t.tab_id == tab_id))
+    reg.tabs.len() < before
+}
+
+/// Releases all tracked tabs belonging to `profile_id` (used when an extension reconnects via `hello`).
+pub fn release_profile_tabs(mut reg: TabRegistry, profile_id: str) -> u64 {
+    let before = reg.tabs.len()
+    reg.tabs.retain(|t| t.profile_id != profile_id)
+    before - reg.tabs.len()
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Resolves a numeric tab id or alias within a specific `profile_id`.
+pub fn resolve_tab_in_profile(reg: TabRegistry, profile_id: str, raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if parse_i64_opt(s) is .Some(n) {
+        return .Some(n)
+    }
+    match reg.tabs.find_index(|t| t.profile_id == profile_id && !t.alias.is_empty() && t.alias == s) {
+        .Some(idx) => .Some(reg.tabs[idx].tab_id),
+        .None => .None,
+    }
+}
+
+/// Result of resolving a tab target across profiles when `--browser` may be omitted.
+pub enum TabTargetMatch {
+    Found { key: TabKey },
+    NumericFallback { tab_id: i64 },
+    Unmatched,
+}
+
+/// Resolves a raw tab identifier across all profiles (when `explicit_profile` is empty or `"default"`)
+/// or strictly inside `explicit_profile`. Fails closed on multi-profile ambiguity.
+pub fn resolve_tab_target(
+    reg: TabRegistry,
+    raw: str,
+    explicit_profile_id: Option<str>,
+) -> std.Result<TabTargetMatch, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Ok(.Unmatched)
+    }
+    let num_opt = parse_i64_opt(s)
+
+    if explicit_profile_id is .Some(pid) {
+        if num_opt is .Some(n) {
+            return .Ok(.Found { key: TabKey { profile_id: pid.clone(), tab_id: n } })
+        }
+        match resolve_tab_in_profile(reg, pid, s) {
+            .Some(n) => return .Ok(.Found { key: TabKey { profile_id: pid.clone(), tab_id: n } }),
+            .None => return .Ok(.Unmatched),
+        }
+    }
+
+    // No explicit profile: search all tracked tabs for matching numeric tab_id or alias.
+    let matches: Vec<TabKey> = []
+    let i: u64 = 0
+    while i < reg.tabs.len() {
+        let t = reg.tabs[i]
+        let is_match = match num_opt {
+            .Some(n) => t.tab_id == n,
+            .None => !t.alias.is_empty() && t.alias == s,
+        }
+        if is_match {
+            matches.push(TabKey { profile_id: t.profile_id.clone(), tab_id: t.tab_id })
+        }
+        i = i + 1
+    }
+    if matches.len() == 1 {
+        return .Ok(.Found { key: matches[0].clone() })
+    }
+    if matches.len() > 1 {
+        let names: Vec<str> = []
+        for m in matches.view_of() {
+            names.push(m.profile_id.clone())
+        }
+        return .Err("tab '${s}' matches multiple profiles (${std.text.join(names, ", ")}); pass --browser <profile> to disambiguate")
+    }
+    match num_opt {
+        .Some(n) => .Ok(.NumericFallback { tab_id: n }),
+        .None => .Ok(.Unmatched),
+    }
+}
+
+/// Updates tab URL/title/active metadata and activity timestamp for `(profile_id, tab_id)`.
+pub fn touch_tab(mut reg: TabRegistry, profile_id: str, tab_id: i64, url: str, title: str, now_ns: u64, client_pid: u32) {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .Some(idx) => {
+            if !url.is_empty() { reg.tabs[idx].url = url.clone() }
+            if !title.is_empty() { reg.tabs[idx].title = title.clone() }
+            reg.tabs[idx].last_used_ns = now_ns
+            if client_pid > 0 && !reg.tabs[idx].client_pids.contains(client_pid) {
+                reg.tabs[idx].client_pids.push(client_pid)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Returns whether `(profile_id, tab_id)` allows mutating actions.
+pub fn check_tab_writable(reg: TabRegistry, profile_id: str, tab_id: i64) -> std.Result<(), str> {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .None => .Err("tab ${std.text.show(tab_id)} is not owned or lent to safari-browse"),
+        .Some(idx) => {
+            let t = reg.tabs[idx]
+            if !(t.agent_opened || t.lent) {
+                return .Err("tab ${std.text.show(tab_id)} is not owned or lent to safari-browse")
+            }
+            if t.read_only {
+                return .Err("tab ${std.text.show(tab_id)} is readOnly")
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Returns whether `(profile_id, tab_id)` may be closed by the agent (agent-opened and not user-lent).
+pub fn check_tab_closable(reg: TabRegistry, profile_id: str, tab_id: i64) -> std.Result<(), str> {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .None => .Err("tab ${std.text.show(tab_id)} is not owned or lent to safari-browse"),
+        .Some(idx) => {
+            let t = reg.tabs[idx]
+            if !(t.agent_opened || t.lent) {
+                return .Err("tab ${std.text.show(tab_id)} is not owned or lent to safari-browse")
+            }
+            if t.lent || !t.agent_opened {
+                return .Err("cannot close user-lent tab ${std.text.show(tab_id)}; use tabs release instead")
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Collects `(profile_id, tab_id)` keys for agent-opened tabs exceeding `ttl_ms` (skipping `keep_open` and user-lent tabs).
+pub fn collect_expired_tabs(reg: TabRegistry, now_ns: u64, ttl_ms: u64) -> Vec<TabKey> {
+    let out: Vec<TabKey> = []
+    if ttl_ms == 0 { return out }
+    let ttl_ns = std.num.min(ttl_ms, MAX_IDLE_TAB_TTL_MS) * 1000000
+    for t in reg.tabs.view_of() {
+        if t.agent_opened && !t.lent && !t.keep_open {
+            if now_ns > t.last_used_ns && (now_ns - t.last_used_ns) >= ttl_ns {
+                out.push(TabKey { profile_id: t.profile_id.clone(), tab_id: t.tab_id })
+            }
+        }
+    }
+    out
+}
+
+/// Serializes managed tabs for `tabs list` / `show`.
+pub fn tabs_to_json(reg: TabRegistry, profile_filter: str) -> str {
+    let items: Vec<TabJson> = []
+    for t in reg.tabs.view_of() {
+        if !profile_filter.is_empty() && t.profile_id != profile_filter {
+            continue
+        }
+        items.push(TabJson {
+            tab_id: t.tab_id,
+            profile_id: t.profile_id.clone(),
+            url: t.url.clone(),
+            title: t.title.clone(),
+            active: t.active,
+            owned: t.agent_opened || t.lent,
+            lent: t.lent,
+            read_only: t.read_only,
+            alias: t.alias.clone(),
+            group: t.group.clone(),
+            opener: t.opener,
+            allowed_origins: t.allowed_origins.clone(),
+        })
+    }
+    std.json.encode(TabsListJson { tabs: items })
+}
+
+/// Checks whether a URL is allowed by `(profile_id, tab_id)`'s `allowed_origins` list.
+/// Returns `false` for unregistered tabs so allowlists fail closed.
+pub fn is_url_allowed_for_tab(reg: TabRegistry, profile_id: str, tab_id: i64, url: str) -> bool {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .None => false,
+        .Some(idx) => sb.core.is_allowed_url(url, reg.tabs[idx].allowed_origins.view_of()),
+    }
+}
+
+/// Returns `Option<TabRecord>` cloned for enriching `tabs.list` / `tabs.show` and policy checks.
+pub fn get_tab_record(reg: TabRegistry, profile_id: str, tab_id: i64) -> Option<TabRecord> {
+    match find_tab_index(reg, profile_id, tab_id) {
+        .Some(idx) => .Some(reg.tabs[idx].clone()),
+        .None => .None,
+    }
+}

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="80 80 864 864">
+  <defs>
+    <linearGradient id="sq-charcoal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c2a2e"/>
+      <stop offset="52%" stop-color="#19181c"/>
+      <stop offset="100%" stop-color="#0e0c10"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="55%" r="48%">
+      <stop offset="0%" stop-color="#dc1f3a" stop-opacity="0.42"/>
+      <stop offset="58%" stop-color="#8a091d" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#8a091d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="blood-vert" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff3d59"/>
+      <stop offset="38%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#8a071b"/>
+    </linearGradient>
+    <linearGradient id="blood-needle-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff4d67"/>
+      <stop offset="100%" stop-color="#c91834"/>
+    </linearGradient>
+    <linearGradient id="blood-needle-r" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#780719"/>
+    </linearGradient>
+    <linearGradient id="silver-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f6f7fb"/>
+      <stop offset="100%" stop-color="#c2c7d4"/>
+    </linearGradient>
+    <linearGradient id="silver-r" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#cfd3df"/>
+      <stop offset="100%" stop-color="#878e9f"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tightly cropped macOS badge (no drop shadow so small 16/32px toolbar icons stay sharp) -->
+  <rect x="96" y="96" width="832" height="832" rx="192" ry="192" fill="url(#sq-charcoal)"/>
+  <rect x="98" y="98" width="828" height="828" rx="190" ry="190" fill="none" stroke="url(#rim)" stroke-width="6"/>
+
+  <circle cx="512" cy="540" r="340" fill="url(#glow)"/>
+
+  <!-- Slightly bolder compass upper arc for toolbar legibility (stops cleanly at the blood line) -->
+  <path d="M 256.38 546 A 264 264 0 1 1 767.62 546" fill="none" stroke="#f5f6fa" stroke-width="34"/>
+
+  <g stroke="#f5f6fa" stroke-width="20" stroke-linecap="round">
+    <line x1="512" y1="216" x2="512" y2="274"/>
+    <line x1="248" y1="480" x2="306" y2="480"/>
+    <line x1="776" y1="480" x2="718" y2="480"/>
+  </g>
+
+  <!-- Glossy blood coating + drips -->
+  <path d="
+    M 240 546
+    C 254 624 270 712 296 712
+    C 320 712 316 676 340 692
+    C 364 708 358 784 390 784
+    C 420 784 420 730 446 738
+    C 472 746 468 846 506 846
+    C 542 846 538 748 566 738
+    C 594 728 592 776 622 776
+    C 654 776 650 704 676 690
+    C 700 676 700 710 720 710
+    C 744 710 762 634 784 546
+    L 748 546
+    C 732 666 634 728 512 728
+    C 390 728 292 666 276 546
+    Z
+  " fill="url(#blood-vert)"/>
+  <path d="M506 858 C514 858 526 882 526 892 A20 20 0 1 1 486 892 C486 882 498 858 506 858 Z" fill="#dc1f3a"/>
+  <path d="M620 792 C626 792 636 812 636 820 A16 16 0 1 1 604 820 C604 812 614 792 620 792 Z" fill="#dc1f3a"/>
+
+  <!-- Bold compass needle -->
+  <g transform="translate(512 480) rotate(40) translate(-512 -480)">
+    <polygon points="512,248 446,480 512,480" fill="url(#blood-needle-l)"/>
+    <polygon points="512,248 578,480 512,480" fill="url(#blood-needle-r)"/>
+    <polygon points="512,712 446,480 512,480" fill="url(#silver-l)"/>
+    <polygon points="512,712 578,480 512,480" fill="url(#silver-r)"/>
+    <circle cx="512" cy="480" r="28" fill="#18161a" stroke="#f5f6fa" stroke-width="6"/>
+    <circle cx="512" cy="480" r="11" fill="#ff3b5c"/>
+  </g>
+</svg>

@@ -1,0 +1,671 @@
+namespace sb.core;
+
+pub const REDACTED: str = "[REDACTED]"
+pub const MAX_UNIX_SOCKET_PATH: u64 = 104
+
+/// Returns the byte offset of the first occurrence of `needle` in `s`, if present.
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Returns true if an HTTP header name carries credentials, cookies, or secrets.
+pub fn is_sensitive_header(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    match lower {
+        "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+        | "set-cookie" | "set-cookie2" | "x-api-key" | "api-key"
+        | "x-auth-token" | "x-access-token" | "x-refresh-token"
+        | "x-csrf-token" | "x-xsrf-token" | "x-session-id" | "x-session-token"
+        | "www-authenticate" | "proxy-authenticate" | "authentication-info" => true,
+        _ => {
+            lower.contains("secret")
+                || lower.contains("token")
+                || lower.contains("password")
+                || lower.contains("apikey")
+                || lower.contains("api-key")
+                || lower.contains("cookie")
+        },
+    }
+}
+
+/// Redacts a header value when its name is sensitive, or redacts URL secrets on Location/Referer.
+pub fn redact_header_value(name: str, value: str) -> str {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if is_sensitive_header(lower) {
+        REDACTED
+    } else if lower == "location" || lower == "referer" {
+        redact_url_secrets(value)
+    } else {
+        redact_text_secrets(value)
+    }
+}
+
+fn is_sensitive_query_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "token" | "access_token" | "refresh_token" | "id_token"
+        | "api_key" | "apikey" | "key" | "secret" | "client_secret"
+        | "password" | "passwd" | "sig" | "signature"
+        | "x-amz-signature" | "x-amz-credential" | "x-amz-security-token"
+        | "session" | "session_id" | "sessionid" | "auth" | "code" => true,
+        _ => {
+            lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("password")
+                || lower.contains("api_key")
+                || lower.contains("apikey")
+                || lower.contains("signature")
+                || lower.contains("credential")
+        },
+    }
+}
+
+fn percent_decode_query_key(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 43 { // '+' -> ' '
+            out.push_byte(32)
+            i = i + 1
+        } else if ch == 37 && i + 2 < raw.len() { // '%'
+            match (std.enc.hex_nibble(raw.byte(i + 1)), std.enc.hex_nibble(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16 + lo)
+                    i = i + 3
+                },
+                _ => {
+                    out.push_byte(ch)
+                    i = i + 1
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            i = i + 1
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+fn redact_kv_pairs(s: str) -> str {
+    let parts = s.split("&")
+    let out_parts: Vec<str> = []
+    for p in parts.view_of() {
+        if find_opt(p, "=") is .Some(eq_at) {
+            let k = p[0..eq_at].clone()
+            let decoded_k = percent_decode_query_key(k)
+            if is_sensitive_query_key(decoded_k) {
+                out_parts.push("${k}=${REDACTED}")
+            } else {
+                out_parts.push(p.clone())
+            }
+        } else {
+            out_parts.push(p.clone())
+        }
+    }
+    std.text.join(out_parts, "&")
+}
+
+fn has_ascii_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 32 || ch == 127 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn has_backslash_before_query(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 63 || ch == 35 { // '?', '#'
+            return false
+        }
+        if ch == 92 { // '\\'
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Splits `url` into `(scheme_lower, auth_start, auth_end, last_at_rel)`.
+/// Authority stops at the first `/`, `\`, `?`, or `#` and locates the LAST `@` inside authority.
+fn split_authority(url: str) -> Option<(str, u64, u64, Option<u64>)> {
+    let scheme_pos = match find_opt(url, "://") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let scheme = std.text.ascii_lower_str(url[0..scheme_pos].clone())
+    let auth_start = scheme_pos + 3
+    let auth_end = url.len()
+    let i: u64 = auth_start
+    while i < url.len() {
+        let ch = url.byte(i)
+        if ch == 47 || ch == 92 || ch == 63 || ch == 35 { // '/', '\\', '?', '#'
+            auth_end = i
+            break
+        }
+        i = i + 1
+    }
+    let last_at: Option<u64> = .None
+    let j: u64 = auth_end
+    while j > auth_start {
+        j = j - 1
+        if url.byte(j) == 64 { // '@'
+            last_at = .Some(j - auth_start)
+            break
+        }
+    }
+    .Some((scheme, auth_start, auth_end, last_at))
+}
+
+fn redact_fragment_secrets(fragment: str) -> str {
+    if fragment.is_empty() {
+        return ""
+    }
+    // Strip leading '#'
+    let body = if fragment.starts_with("#") { fragment[1..fragment.len()].clone() } else { fragment.clone() }
+    if find_opt(body, "?") is .Some(q_at) {
+        let fbase = body[0..q_at]
+        let fquery = body[q_at + 1..body.len()].clone()
+        let red = redact_kv_pairs(fquery)
+        return "#${fbase}?${red}"
+    }
+    if body.contains("=") {
+        let red = redact_kv_pairs(body)
+        return "#${red}"
+    }
+    fragment.clone()
+}
+
+/// Redacts sensitive query parameters, fragment tokens, and embedded userinfo credentials in a URL.
+pub fn redact_url_secrets(url: str) -> str {
+    let working = url.clone()
+
+    // Redact user:pass@ in authority only (stops at '/', '\\', '?', or '#'; uses LAST '@').
+    if split_authority(working) is .Some((_, auth_start, _, .Some(at_rel))) {
+        let prefix = working[0..auth_start]
+        let host_and_rest = working[auth_start + at_rel + 1..working.len()]
+        working = "${prefix}${REDACTED}@${host_and_rest}"
+    }
+
+    // Separate and redact fragment (#...) if present.
+    let hash_part = ""
+    let base_and_query = working.clone()
+    if find_opt(working, "#") is .Some(hash_at) {
+        base_and_query = working[0..hash_at].clone()
+        hash_part = redact_fragment_secrets(working[hash_at..working.len()].clone())
+    }
+
+    if find_opt(base_and_query, "?") is .Some(q_at) {
+        let base = base_and_query[0..q_at]
+        let query = base_and_query[q_at + 1..base_and_query.len()].clone()
+        let joined = redact_kv_pairs(query)
+        return "${base}?${joined}${hash_part}"
+    }
+
+    "${base_and_query}${hash_part}"
+}
+
+fn is_auth_delim(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 59 || c == 34 || c == 39 || c == 41 || c == 93 || c == 125
+}
+
+fn is_hws(c: u8) -> bool {
+    c == 32 || c == 9
+}
+
+fn find_auth_scheme(text: str, scheme: str) -> Option<u64> {
+    let s_len = scheme.len()
+    let from: u64 = 0
+    while from < text.len() {
+        let off = match find_opt(text[from..text.len()], scheme) {
+            .Some(o) => from + o,
+            .None => return .None,
+        }
+        let after = off + s_len
+        if after < text.len() && is_hws(text.byte(after)) {
+            return .Some(off)
+        }
+        from = after
+    }
+    .None
+}
+
+/// Redacts all Bearer and Basic authorization secrets inside free-form text.
+pub fn redact_text_secrets(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    let changed = false
+
+    while pos < text.len() {
+        let rest_lower = lower[pos..lower.len()]
+        let bearer_off = find_auth_scheme(rest_lower, "bearer")
+        let basic_off = find_auth_scheme(rest_lower, "basic")
+
+        let match_off: Option<u64> = .None
+        let scheme_len: u64 = 0
+        match (bearer_off, basic_off) {
+            (.Some(b), .Some(k)) => {
+                if b <= k {
+                    match_off = .Some(b)
+                    scheme_len = 6
+                } else {
+                    match_off = .Some(k)
+                    scheme_len = 5
+                }
+            },
+            (.Some(b), .None) => {
+                match_off = .Some(b)
+                scheme_len = 6
+            },
+            (.None, .Some(k)) => {
+                match_off = .Some(k)
+                scheme_len = 5
+            },
+            (.None, .None) => (),
+        }
+
+        if match_off is .Some(off) {
+            changed = true
+            let abs_start = pos + off
+            let tok_start = abs_start + scheme_len
+            while tok_start < text.len() && is_hws(text.byte(tok_start)) {
+                tok_start = tok_start + 1
+            }
+            out.push_str(text[pos..tok_start])
+            out.push_str(REDACTED)
+            let tok_end = tok_start
+            while tok_end < text.len() {
+                if is_auth_delim(text.byte(tok_end)) {
+                    break
+                }
+                tok_end = tok_end + 1
+            }
+            pos = tok_end
+        } else {
+            out.push_str(text[pos..text.len()])
+            break
+        }
+    }
+
+    if !changed {
+        return text.clone()
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Extracts lowercased URL scheme (e.g. "https") without trailing `:`.
+pub fn url_scheme(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if find_opt(trimmed, ":") is .Some(colon) {
+        if colon == 0 {
+            return .None
+        }
+        return .Some(std.text.ascii_lower_str(trimmed[0..colon].clone()))
+    }
+    .None
+}
+
+/// Returns true for schemes that must never be navigated to by automation.
+pub fn is_restricted_scheme(url: str) -> bool {
+    match url_scheme(url) {
+        .Some(s) => match s {
+            "javascript" | "vbscript" | "file" | "data" | "blob" | "safari-extension" | "safari-web-extension" | "webkit-internal" | "chrome" | "chrome-extension" => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Extracts normalized host (without port or userinfo) from an http/https URL.
+pub fn url_host(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let (_, auth_start, auth_end, last_at) = match split_authority(trimmed) {
+        .Some(parts) => parts,
+        .None => return .None,
+    }
+    let host_start = match last_at {
+        .Some(at_rel) => auth_start + at_rel + 1,
+        .None => auth_start,
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+    let authority = trimmed[host_start..auth_end].clone()
+    // IPv6 literal [::1]:8080
+    if authority.starts_with("[") {
+        if find_opt(authority, "]") is .Some(close) {
+            return .Some(std.text.ascii_lower_str(authority[0..close + 1].clone()))
+        }
+        return .None
+    }
+    if find_opt(authority, ":") is .Some(colon) {
+        return .Some(std.text.ascii_lower_str(authority[0..colon].clone()))
+    }
+    .Some(std.text.ascii_lower_str(authority))
+}
+
+/// Extracts normalized origin (`scheme://host[:port]`) from an absolute URL,
+/// stripping default ports (`:80` for `http`, `:443` for `https`).
+pub fn url_origin(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let (scheme, auth_start, auth_end, last_at) = match split_authority(trimmed) {
+        .Some(parts) => parts,
+        .None => return .None,
+    }
+    let host_start = match last_at {
+        .Some(at_rel) => auth_start + at_rel + 1,
+        .None => auth_start,
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+    let (host, port_opt) = match split_host_port(trimmed[host_start..auth_end].clone()) {
+        .Some(hp) => hp,
+        .None => return .None,
+    }
+    if host.is_empty() {
+        return .None
+    }
+    match normalize_port(scheme, port_opt) {
+        .Some(p) => .Some("${scheme}://${host}:${p}"),
+        .None => .Some("${scheme}://${host}"),
+    }
+}
+
+fn split_host_port(authority: str) -> Option<(str, Option<str>)> {
+    if authority.is_empty() {
+        return .None
+    }
+    if authority.starts_with("[") {
+        let close = match find_opt(authority, "]") {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let host = std.text.ascii_lower_str(authority[0..close + 1].clone())
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != 58 { // ':'
+                return .None
+            }
+            let port = authority[close + 2..authority.len()].clone()
+            return .Some((host, if port.is_empty() { .None } else { .Some(port) }))
+        }
+        return .Some((host, .None))
+    }
+    if find_opt(authority, ":") is .Some(colon) {
+        let host = std.text.ascii_lower_str(authority[0..colon].clone())
+        let port = authority[colon + 1..authority.len()].clone()
+        return .Some((host, if port.is_empty() { .None } else { .Some(port) }))
+    }
+    .Some((std.text.ascii_lower_str(authority), .None))
+}
+
+fn url_port(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let (_, auth_start, auth_end, last_at) = match split_authority(trimmed) {
+        .Some(parts) => parts,
+        .None => return .None,
+    }
+    let host_start = match last_at {
+        .Some(at_rel) => auth_start + at_rel + 1,
+        .None => auth_start,
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+    match split_host_port(trimmed[host_start..auth_end].clone()) {
+        .Some((_, p)) => p,
+        .None => .None,
+    }
+}
+
+fn normalize_port(scheme: str, port: Option<str>) -> Option<str> {
+    if port is .Some(p) {
+        if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+            return .None
+        }
+        return .Some(p.clone())
+    }
+    .None
+}
+
+fn effective_port(url: str) -> Option<str> {
+    if url_port(url) is .Some(p) {
+        return .Some(p)
+    }
+    match url_scheme(url) {
+        .Some("http") => .Some("80"),
+        .Some("https") => .Some("443"),
+        _ => .None,
+    }
+}
+
+fn wildcard_host_port_matches(
+    host: str,
+    u_port: Option<str>,
+    u_eff_port: Option<str>,
+    suffix: str,
+    scheme_for_ports: Option<str>,
+) -> bool {
+    let (p_host, p_port) = match split_host_port(suffix) {
+        .Some(hp) => hp,
+        .None => return false,
+    }
+    if scheme_for_ports is .Some(scheme) {
+        if normalize_port(scheme, u_port) != normalize_port(scheme, p_port) {
+            return false
+        }
+    } else if p_port is .Some(want_port) {
+        if u_eff_port != .Some(want_port) {
+            return false
+        }
+    }
+    host == p_host || host.ends_with(".${p_host}")
+}
+
+fn origin_entry_matches(url: str, pattern: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern.trim())
+    if p.is_empty() || has_ascii_control(p) || p.contains("\\") || p.contains("@") {
+        return false
+    }
+    if p == "*" {
+        return true
+    }
+    let orig = match url_origin(url) {
+        .Some(o) => o,
+        .None => return false,
+    }
+    let host = match url_host(url) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let u_port = url_port(url)
+    let u_eff_port = effective_port(url)
+    // Strip trailing slash from pattern if present.
+    let norm_p = p
+    if norm_p.ends_with("/") {
+        norm_p = norm_p[0..norm_p.len() - 1].clone()
+    }
+    if orig == norm_p {
+        return true
+    }
+    // Wildcard origin like https://*.example.com or https://*.example.com:8443
+    if find_opt(norm_p, "://*.") is .Some(idx) {
+        let p_scheme = norm_p[0..idx].clone()
+        let suffix = norm_p[idx + 5..norm_p.len()] // after ://*.
+        if url_scheme(url) is .Some(u_scheme) {
+            if u_scheme == p_scheme && wildcard_host_port_matches(host, u_port, u_eff_port, suffix, .Some(p_scheme)) {
+                return true
+            }
+        }
+        return false
+    }
+    // Exact origin entry with explicit default port like https://example.com:443 or http://example.com:80
+    if norm_p.contains("://") {
+        if split_authority(norm_p) is .Some((_, _, auth_end, .None)) {
+            if auth_end == norm_p.len() && url_origin(norm_p) == .Some(orig) {
+                return true
+            }
+        }
+        return false
+    }
+    // Wildcard domain like *.example.com or *.example.com:8443
+    if norm_p.starts_with("*.") {
+        let suffix = norm_p[2..norm_p.len()]
+        return wildcard_host_port_matches(host, u_port, u_eff_port, suffix, .None)
+    }
+    // Plain host or host:port entry like example.com or example.com:8443
+    if !norm_p.contains("/") {
+        if split_host_port(norm_p) is .Some((p_host, p_port)) {
+            if host == p_host {
+                match p_port {
+                    .None => return true,
+                    .Some(want_port) => return u_eff_port == .Some(want_port),
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `url` is allowed under `allowed_origins`.
+/// Empty `allowed_origins` permits any non-restricted http/https (or about:blank) URL.
+/// Non-empty `allowed_origins` rejects `about:blank` unless its live origin is separately verified.
+pub fn is_allowed_url(url: str, allowed_origins: [str]) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed == "about:blank" {
+        return allowed_origins.len() == 0
+    }
+    if is_restricted_scheme(trimmed) {
+        return false
+    }
+    if has_ascii_control(trimmed) || has_backslash_before_query(trimmed) {
+        return false
+    }
+    match split_authority(trimmed) {
+        .Some((_, _, _, .Some(_))) => return false, // Reject userinfo '@' in authority
+        _ => (),
+    }
+    match url_scheme(trimmed) {
+        .Some(s) => {
+            if s != "http" && s != "https" {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    if url_origin(trimmed).is_none() {
+        return false
+    }
+    if allowed_origins.len() == 0 {
+        return true
+    }
+    for entry in allowed_origins {
+        if origin_entry_matches(trimmed, entry) {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforces URL/origin allowlist policy and returns a typed `Refused` error on violation.
+pub fn check_url_allowed(url: str, allowed_origins: [str]) fails { DriverError } {
+    if is_restricted_scheme(url) {
+        fail DriverError.Refused { message: "restricted URL scheme is not allowed: $url" }
+    }
+    if !is_allowed_url(url, allowed_origins) {
+        let orig = url_origin(url) ?? url.clone()
+        fail DriverError.Refused { message: "URL origin is not in allowedOrigins: $orig" }
+    }
+}
+
+/// Converts a profile name into a lowercase ASCII slug (`"My Work"` -> `"my-work"`).
+pub fn slugify_profile(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    let prev_dash = true
+    let i: u64 = 0
+    while i < name.len() {
+        let ch = name.byte(i)
+        let is_lower = ch >= 97 && ch <= 122
+        let is_upper = ch >= 65 && ch <= 90
+        let is_digit = ch >= 48 && ch <= 57
+        if is_lower || is_digit {
+            b.push_byte(ch)
+            prev_dash = false
+        } else if is_upper {
+            b.push_byte(ch + 32)
+            prev_dash = false
+        } else if !prev_dash {
+            b.push_byte(45) // '-'
+            prev_dash = true
+        }
+        i = i + 1
+    }
+    let raw = b.to_str() ?? ""
+    if raw.ends_with("-") {
+        raw[0..raw.len() - 1].clone()
+    } else {
+        raw
+    }
+}
+
+/// Returns true if `query` matches a profile by ID, name (case-insensitive), or slug.
+pub fn profile_matches(profile: ProfileInfo, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() || std.text.eq_ignore_ascii_case(q, "default") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(profile.profile_id, q)
+        || std.text.eq_ignore_ascii_case(profile.profile_name, q)
+    {
+        return true
+    }
+    let ql = std.text.ascii_lower_str(q)
+    slugify_profile(profile.profile_name) == ql || slugify_profile(profile.profile_id) == ql
+}
+
+/// Resolves the Unix socket path from an optional env override and home directory.
+/// When neither is set, falls back to a UID-scoped subdirectory under `/tmp`.
+pub fn default_socket_path_from(override_env: Option<str>, home_dir: Option<str>) -> str {
+    if override_env is .Some(ov) {
+        let t = ov.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if home_dir is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            if h.ends_with("/") {
+                return "${h}.local/state/safari-browse/relay.sock"
+            }
+            return "${h}/.local/state/safari-browse/relay.sock"
+        }
+    }
+    let uid = std.os.current_euid() ?? 0
+    "/tmp/safari-browse-${uid}/relay.sock"
+}
+
+/// Validates that a Unix domain socket path fits within macOS `sun_path` (< 104 bytes).
+pub fn validate_socket_path(path: str) fails { DriverError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail DriverError.Protocol { message: "Unix socket path must not be empty" }
+    }
+    if trimmed.len() >= MAX_UNIX_SOCKET_PATH {
+        let len = trimmed.len()
+        fail DriverError.Protocol {
+            message: "Unix socket path is $len bytes (must be < $MAX_UNIX_SOCKET_PATH bytes): $trimmed",
+        }
+    }
+}

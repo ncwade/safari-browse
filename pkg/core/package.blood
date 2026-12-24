@@ -1,0 +1,5 @@
+Package {
+    name: "sb.core"
+    caps: []
+    test_caps: []
+}

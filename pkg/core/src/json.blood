@@ -1,0 +1,126 @@
+namespace sb.core;
+
+/// Escapes a string as a JSON string literal (including surrounding quotes) using `std.json.push_str`.
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    c.opt_str(key) ?? .None
+}
+
+pub fn str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    opt_str(c, key) ?? fallback.clone()
+}
+
+pub fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    c.opt_bool(key) ?? .None
+}
+
+pub fn bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    opt_bool(c, key) ?? fallback
+}
+
+pub fn opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    c.opt_i64(key) ?? .None
+}
+
+pub fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    c.opt_u64(key) ?? .None
+}
+
+pub fn u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    opt_u64(c, key) ?? fallback
+}
+
+pub fn f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    c.f64_or(key, fallback) ?? fallback
+}
+
+/// Returns the raw JSON source slice for `c` as an owned UTF-8 string, or `fallback` on error.
+pub fn raw_str(c: std.json.Cursor, fallback: str) -> str {
+    let raw = c.raw() ?? return fallback.clone()
+    std.text.from_utf8_slice(raw) ?? fallback.clone()
+}
+
+/// Returns the raw JSON value of object field `key` as an owned UTF-8 string, or `fallback`.
+pub fn raw_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    match c.opt_field(key) ?? .None {
+        .Some(sub) => raw_str(sub, fallback),
+        .None => fallback.clone(),
+    }
+}
+
+/// Reads a string array field from a JSON cursor (returns empty `Vec` on missing/non-array).
+pub fn str_vec(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (c.opt_field(key) ?? .None) is .Some(arr) {
+        let cur = arr
+        while (cur.next_elem() ?? .None) is .Some(item) {
+            let s = item.as_str() ?? break
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Appends `"key":<raw_json>` (with leading `,` when `!first`) to a JSON object buffer.
+pub fn push_kv_raw(mut b: std.bytes.Bytes, first: bool, key: str, raw_json: str) {
+    if !first { b.push_byte(44) }
+    std.json.push_str(mut b, key)
+    b.push_byte(58)
+    b.push_str(if raw_json.is_empty() { "null" } else { raw_json })
+}
+
+/// Rewrites every field of a JSON object cursor by calling `transform(key, value)`
+/// to produce each field's raw JSON value.
+pub fn rewrite_object(
+    obj_cur: std.json.Cursor,
+    transform: (str, std.json.Cursor) -> str from { transform },
+) -> str {
+    let c = obj_cur
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    let first = true
+    while (c.next_field() ?? .None) is .Some(f) {
+        let fkey = f.key_str() ?? ""
+        push_kv_raw(mut b, first, fkey, transform(fkey, f.value))
+        first = false
+    }
+    b.push_byte(125)
+    b.to_str() ?? "{}"
+}
+
+/// Updates or inserts a top-level key in a JSON object string.
+pub fn json_set_object_key(obj_json: str, target_key: str, val_json: str) -> str {
+    let trimmed = obj_json.trim()
+    let safe_val = if val_json.is_empty() { "null" } else { val_json }
+    let replaced = false
+    let rewritten = if trimmed.starts_with("{") {
+        let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        rewrite_object(c, { fkey, val =>
+            if fkey == target_key {
+                replaced = true
+                safe_val
+            } else {
+                raw_str(val, "null")
+            }
+        })
+    } else {
+        "{}"
+    }
+    if replaced {
+        return rewritten
+    }
+    let b = std.bytes.Bytes.new()
+    let qkey = json_quote(target_key)
+    if rewritten == "{}" {
+        b.push_str("{${qkey}:${safe_val}}")
+    } else {
+        b.push_str(rewritten[0..rewritten.len() - 1])
+        b.push_str(",${qkey}:${safe_val}}")
+    }
+    b.to_str() ?? obj_json.clone()
+}

@@ -1,0 +1,41 @@
+{
+  "helpersVersion": "safari-webext-v1",
+  "defaultPollTimeoutMs": 25000,
+  "packagedScripts": [
+    "demonstrate-install",
+    "demonstrate-remove",
+    "demonstrate-take",
+    "handoff-install",
+    "handoff-remove",
+    "handoff-wait",
+    "labels",
+    "tab-info"
+  ],
+  "allowedEvents": [
+    "tab.created",
+    "tab.removed",
+    "nav.committed",
+    "nav.domContentLoaded",
+    "nav.completed",
+    "nav.urlChanged",
+    "net.started",
+    "net.headers",
+    "net.finished",
+    "net.failed",
+    "tab.lent",
+    "tab.unshared"
+  ],
+  "rpcMethods": [
+    "tabs.list",
+    "tabs.create",
+    "tabs.close",
+    "tabs.release",
+    "tabs.captureNetwork",
+    "tabs.navigate",
+    "tabs.reload",
+    "tabs.history",
+    "tabs.screenshot",
+    "frame.rpc",
+    "frame.evalMain"
+  ]
+}

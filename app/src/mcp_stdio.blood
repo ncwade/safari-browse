@@ -1,0 +1,260 @@
+namespace safari_browse;
+
+/// Maximum newline-delimited JSON-RPC request size accepted on MCP stdio (16 MiB).
+const MAX_MCP_LINE_BYTES: u64 = 16777216;
+
+@derive(std.Json)
+struct JsonRpcOk {
+    jsonrpc: str,
+    @std.Json(raw: true)
+    id: str,
+    @std.Json(raw: true)
+    result: str,
+}
+
+@derive(std.Json)
+struct JsonRpcErrorBody {
+    code: i64,
+    message: str,
+}
+
+@derive(std.Json)
+struct JsonRpcErr {
+    jsonrpc: str,
+    @std.Json(raw: true)
+    id: str,
+    error: JsonRpcErrorBody,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct McpToolEntry {
+    name: str,
+    description: str,
+    @std.Json(raw: true)
+    input_schema: str,
+}
+
+@derive(std.Json)
+struct McpToolsList {
+    tools: Vec<McpToolEntry>,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+enum McpContentItem {
+    Image { data: str, mime_type: str },
+    Text { text: str },
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct McpToolCallResult {
+    content: Vec<McpContentItem>,
+    is_error: bool,
+}
+
+@derive(std.Json)
+struct McpServerInfo {
+    name: str,
+    version: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct McpInitializeResult {
+    protocol_version: str,
+    @std.Json(raw: true)
+    capabilities: str,
+    server_info: McpServerInfo,
+    instructions: str,
+}
+
+fn write_jsonrpc_line(line: str) -> bool needs { std.sys.Stdio } {
+    let out = "${line}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+enum StdinLine {
+    Line { text: str },
+    InvalidUtf8,
+    TooLarge,
+    Eof,
+}
+
+fn read_stdin_line(mut buf: std.bytes.Bytes) -> StdinLine needs { std.sys.Stdio } {
+    let scan_pos: u64 = 0
+    loop {
+        let bv = buf.view_of()
+        while scan_pos < bv.len() {
+            if bv[scan_pos] == 10 {
+                let end = if scan_pos > 0 && bv[scan_pos - 1] == 13 { scan_pos - 1 } else { scan_pos }
+                let too_large = end > MAX_MCP_LINE_BYTES
+                let decoded_opt: Option<str> = if too_large {
+                    .None
+                } else {
+                    try { .Some(std.text.from_utf8_slice(bv[0..end])?) } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                }
+                let rest = std.bytes.Bytes.with_capacity(bv.len() - scan_pos - 1)
+                if scan_pos + 1 < bv.len() {
+                    rest.push_bytes(bv[scan_pos + 1..bv.len()])
+                }
+                buf = rest
+                if too_large { return .TooLarge }
+                return match decoded_opt {
+                    .Some(line) => .Line { text: line },
+                    .None => .InvalidUtf8,
+                }
+            }
+            scan_pos = scan_pos + 1
+        }
+        if bv.len() > MAX_MCP_LINE_BYTES {
+            buf.clear()
+            return .TooLarge
+        }
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            if buf.is_empty() { return .Eof }
+            if buf.len() > MAX_MCP_LINE_BYTES {
+                buf.clear()
+                return .TooLarge
+            }
+            let tail_opt: Option<str> = try { .Some(buf.to_str()?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            buf.clear()
+            return match tail_opt {
+                .Some(tail) => .Line { text: tail },
+                .None => .InvalidUtf8,
+            }
+        }
+    }
+}
+
+fn jsonrpc_ok(id_raw: str, result_raw: str) -> str {
+    std.json.encode(JsonRpcOk { jsonrpc: "2.0", id: id_raw.clone(), result: result_raw.clone() })
+}
+
+fn jsonrpc_err(id_raw: str, code: i64, msg: str) -> str {
+    std.json.encode(JsonRpcErr {
+        jsonrpc: "2.0",
+        id: if id_raw.is_empty() { "null" } else { id_raw.clone() },
+        error: JsonRpcErrorBody { code: code, message: msg.clone() },
+    })
+}
+
+fn build_tools_list_json() -> str {
+    let specs = sb.core.all_tool_specs()
+    let items: Vec<McpToolEntry> = []
+    for sp in specs.view_of() {
+        if !sp.supported { continue }
+        items.push(McpToolEntry {
+            name: sp.name.clone(),
+            description: sp.description.clone(),
+            input_schema: sp.input_schema.clone(),
+        })
+    }
+    std.json.encode(McpToolsList { tools: items })
+}
+
+fn build_tool_call_result_json(tool_name: str, reply: RelayToolReply) -> str {
+    let items: Vec<McpContentItem> = []
+    if reply.ok && tool_name == "screenshot" {
+        match extract_screenshot_image(reply) {
+            .Some((mime, b64)) => {
+                items.push(McpContentItem.Image { data: b64, mime_type: mime })
+                let tc = std.json.Cursor.new(std.bytes.of_str(reply.text))
+                let labels_raw = sb.core.raw_field(tc, "labels", "").trim()
+                if !labels_raw.is_empty() && labels_raw != "null" && labels_raw != "[]" {
+                    items.push(McpContentItem.Text { text: labels_raw })
+                }
+            }
+            .None => items.push(McpContentItem.Text { text: reply.text.clone() }),
+        }
+    } else {
+        items.push(McpContentItem.Text { text: reply.text.clone() })
+    }
+    std.json.encode(McpToolCallResult { content: items, is_error: !reply.ok })
+}
+
+fn run_mcp(port: u16) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    let _ = ensure_relay_running(port)
+    let rx = std.bytes.Bytes.new()
+
+    loop {
+        let line = match read_stdin_line(mut rx) {
+            .Line { text } => text,
+            .InvalidUtf8 => {
+                if !write_jsonrpc_line(jsonrpc_err("null", -32700, "Parse error")) { break }
+                continue
+            }
+            .TooLarge => {
+                let _ = write_jsonrpc_line(jsonrpc_err("null", -32600, "request exceeds 16 MiB limit"))
+                break
+            }
+            .Eof => break,
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !is_valid_json_object(trimmed) {
+            if !write_jsonrpc_line(jsonrpc_err("null", -32700, "Parse error")) { break }
+            continue
+        }
+
+        let rc = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let id_raw = sb.core.raw_field(rc, "id", "")
+        let is_notification = id_raw.is_empty()
+        let method = sb.core.str_or(rc, "method", "")
+        let params_raw = sb.core.raw_field(rc, "params", "{}")
+        let pc = std.json.Cursor.new(std.bytes.of_str(params_raw))
+
+        if method == "initialize" {
+            let proto = sb.core.str_or(pc, "protocolVersion", "2025-11-25")
+            let pv = if proto.is_empty() { "2025-11-25" } else { proto }
+            if !is_notification {
+                let res = std.json.encode(McpInitializeResult {
+                    protocol_version: pv,
+                    capabilities: r#"{"tools":{"listChanged":false}}"#,
+                    server_info: McpServerInfo { name: "safari-browse", version: sb.core.VERSION },
+                    instructions: sb.relay.RELAY_INSTRUCTIONS,
+                })
+                if !write_jsonrpc_line(jsonrpc_ok(id_raw, res)) { break }
+            }
+            continue
+        }
+
+        if is_notification {
+            continue
+        }
+        let wrote = match method {
+            "ping" => write_jsonrpc_line(jsonrpc_ok(id_raw, "{}")),
+            "tools/list" => write_jsonrpc_line(jsonrpc_ok(id_raw, build_tools_list_json())),
+            "tools/call" => {
+                let tname = sb.core.str_or(pc, "name", "")
+                let targs_raw = sb.core.raw_field(pc, "arguments", "{}").trim()
+                let targs = if targs_raw.is_empty() || targs_raw == "null" { "{}" } else { targs_raw }
+                if !is_valid_json_object(targs) {
+                    if !write_jsonrpc_line(jsonrpc_err(id_raw, -32602, "Invalid params: arguments must be a JSON object")) { break }
+                    continue
+                }
+                let resp = call_relay_tool(port, tname, targs, "")
+                if resp.status == 503 && ensure_relay_running(port) {
+                    resp = call_relay_tool(port, tname, targs, "")
+                }
+                let reply = parse_relay_tool_reply(resp)
+                write_jsonrpc_line(jsonrpc_ok(id_raw, build_tool_call_result_json(tname, reply)))
+            }
+            _ => write_jsonrpc_line(jsonrpc_err(id_raw, -32601, "Method not found: ${method}")),
+        }
+        if !wrote { break }
+    }
+    0
+}

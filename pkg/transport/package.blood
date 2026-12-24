@@ -1,0 +1,8 @@
+Package {
+    name: "sb.transport"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "sb.core" }
+    ]
+}
